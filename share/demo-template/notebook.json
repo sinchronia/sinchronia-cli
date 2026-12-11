@@ -1,0 +1,185 @@
+{
+  "id": "__NAME__",
+  "title": "__TITLE__",
+  "blurb": "Your own demo: events by kind, kept current",
+  "demo": "__NAME__",
+  "prefix": "sinc-__NAME__-",
+  "marker": "sinc-__NAME__-main",
+  "tables": [
+    "__NAME___events",
+    "__NAME___by_kind"
+  ],
+  "lake": [
+    "__NAME___events",
+    "__NAME___by_kind"
+  ],
+  "main": "__NAME___events",
+  "summary": "__NAME___by_kind",
+  "jobs": {
+    "sinc-__NAME__-main": {
+      "verb": "load",
+      "reads": [
+        "source___NAME___event"
+      ],
+      "lookups": [],
+      "writes": [
+        "__NAME___events"
+      ],
+      "gen": [
+        "source___NAME___event"
+      ]
+    },
+    "sinc-__NAME__-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "__NAME___events"
+      ],
+      "lookups": [],
+      "writes": [
+        "__NAME___by_kind"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "This is your own demo. Replace this text with the story you want to tell, then work through the cells from top to bottom."
+    },
+    {
+      "type": "note",
+      "title": "Where changes come in",
+      "text": "Rows enter the Streamhouse here. In this demo a generator invents ten every second.",
+      "stage": "capture"
+    },
+    {
+      "type": "note",
+      "title": "Watch rows arrive",
+      "text": "An ordinary table, read live. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT event_id, kind, amount\nFROM __NAME___events",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "One table, live and in the lake",
+      "text": "Fresh rows sit in the live part. Older rows move into open lake files about every 30 seconds.",
+      "stage": "transport"
+    },
+    {
+      "type": "note",
+      "title": "What is in the lake",
+      "text": "Only the rows that were already tiered."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS events_in_lake\nFROM __NAME___events$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "And in total",
+      "text": "Lake plus live."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS events_total\nFROM __NAME___events",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "Flink counts and adds up per kind, continuously.",
+      "stage": "transform"
+    },
+    {
+      "type": "note",
+      "title": "Events per kind",
+      "text": "Run it, then press Keep re-running and watch the numbers move."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT kind, event_count, total_amount\nFROM __NAME___by_kind\nORDER BY event_count DESC",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Know what you have",
+      "text": "The catalog knows every table, and rules say what its rows must look like.",
+      "stage": "govern"
+    },
+    {
+      "type": "note",
+      "title": "The table, described",
+      "text": "Columns, types and the key."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE __NAME___events",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Rules this table must keep",
+      "text": "Checked again and again while this notebook is open."
+    },
+    {
+      "type": "expect",
+      "table": "__NAME___events",
+      "every": 20,
+      "rules": [
+        "event_id is unique",
+        "kind in small, medium, large",
+        "amount between 1 and 500",
+        "rows keep arriving",
+        "lake is fresh within 90 seconds"
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications look one row up, analysts read the lake, and AI agents ask through the Agents page.",
+      "stage": "serve"
+    },
+    {
+      "type": "note",
+      "title": "One kind, looked up by its key",
+      "text": "The way an application would ask."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM __NAME___by_kind\nWHERE kind = 'large'",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "The lake commits",
+      "text": "Every commit of the tiering job."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM __NAME___events$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "Write your own query."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "experiments": {
+    "xray": {
+      "tables": [
+        "__NAME___events"
+      ]
+    }
+  }
+}

@@ -1,0 +1,63 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: clickstream
+-- Generated data flows through Flink into Fluss tables that tier into the lake.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_click (
+    `event_id` BIGINT,
+    `user_id` INT,
+    `page` STRING,
+    `device` STRING,
+    `country` STRING
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.event_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.user_id.expression' = '#{number.numberBetween ''1'',''500''}',
+    'fields.page.expression' = '#{regexify ''(home|search|product|cart|checkout|help){1}''}',
+    'fields.device.expression' = '#{regexify ''(phone|laptop|tablet){1}''}',
+    'fields.country.expression' = '#{regexify ''(DE|FR|US|JP|BR|IN){1}''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS page_views (
+    `event_id` BIGINT,
+    `user_id` INT,
+    `page` STRING,
+    `device` STRING,
+    `country` STRING,
+    PRIMARY KEY (`event_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-clickstream-main';
+INSERT INTO page_views SELECT * FROM `default_catalog`.`default_database`.source_click;
+
+-- Last on purpose: if this part fails, the rest of the demo still runs.
+CREATE TABLE IF NOT EXISTS views_by_page (
+    `page` STRING NOT NULL,
+    `view_count` BIGINT,
+    `visitor_count` BIGINT,
+    PRIMARY KEY (`page`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-clickstream-summary';
+INSERT INTO views_by_page
+SELECT COALESCE(page, 'unknown'), COUNT(*), COUNT(DISTINCT user_id)
+FROM page_views
+GROUP BY COALESCE(page, 'unknown');
+
+RESET 'pipeline.name';

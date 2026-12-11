@@ -1,0 +1,414 @@
+{
+  "id": "ml",
+  "title": "Model: card fraud",
+  "blurb": "Card payments become features, a model learns from the lake and then scores every payment live",
+  "demo": "ml",
+  "prefix": "sinc-ml-",
+  "marker": "sinc-ml-main",
+  "tables": [
+    "payment_scores",
+    "payments",
+    "card_features",
+    "payment_features"
+  ],
+  "lake": [
+    "payments",
+    "card_features",
+    "payment_features",
+    "payment_scores"
+  ],
+  "main": "payment_features",
+  "summary": "payment_features",
+  "jobs": {
+    "sinc-ml-main": {
+      "verb": "load",
+      "reads": [
+        "source_card_payment"
+      ],
+      "lookups": [],
+      "writes": [
+        "payments"
+      ],
+      "gen": [
+        "source_card_payment"
+      ]
+    },
+    "sinc-ml-cards": {
+      "verb": "aggregate",
+      "reads": [
+        "payments"
+      ],
+      "lookups": [],
+      "writes": [
+        "card_features"
+      ],
+      "gen": []
+    },
+    "sinc-ml-summary": {
+      "verb": "features",
+      "reads": [
+        "payments"
+      ],
+      "lookups": [
+        "card_features"
+      ],
+      "writes": [
+        "payment_features"
+      ],
+      "gen": []
+    },
+    "sinc-ml-model": {
+      "verb": "score",
+      "reads": [
+        "payment_features"
+      ],
+      "lookups": [],
+      "writes": [
+        "payment_scores"
+      ],
+      "gen": [],
+      "deployed": "workbench"
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "A fraud team wants to catch bad card payments while they happen. This notebook goes the whole way: payments come in, Flink turns them into features, a model learns from the history in the lake, and then scores every new payment the moment it arrives. Work through the cells from top to bottom."
+    },
+    {
+      "type": "note",
+      "title": "Where changes come in",
+      "text": "Card payments enter the Streamhouse here. In this sandbox a generator invents them, 20 every second. In a real system they come from the payment processor as they are authorised.",
+      "stage": "capture"
+    },
+    {
+      "type": "note",
+      "title": "Watch payments arrive",
+      "text": "An ordinary table, read live. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT payment_id, card_id, merchant, country, amount\nFROM payments",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "One table, live and in the lake",
+      "text": "Fluss keeps every payment as a table. Fresh rows sit in the live part, older rows move into open lake files. The lake part is what a model can learn from: it is history, and it does not move while you train.",
+      "stage": "transport"
+    },
+    {
+      "type": "note",
+      "title": "How much history is in the lake",
+      "text": "Only the rows that were already tiered into Apache Paimon files. This is the training set, and it grows every 30 seconds."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS payments_in_lake\nFROM payment_features$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "And how much there is in total",
+      "text": "Lake plus live. The difference is what arrived since the last commit."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS payments_total\nFROM payment_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Features that keep themselves current",
+      "text": "Flink turns raw payments into features. One job keeps a row per card up to date. A second job writes, for every payment, what its card looked like at that moment. Nothing is recomputed at night, and a model never sees features from the future.",
+      "stage": "transform"
+    },
+    {
+      "type": "note",
+      "title": "Features per card",
+      "text": "How often each card was used, in how many countries, and its largest payment. Run it twice: the numbers move."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT card_id, payments_so_far, countries_used, largest_payment\nFROM card_features\nORDER BY payments_so_far DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Every payment with its features",
+      "text": "This is the table a data scientist asks for: one row per payment, the features as they were when it arrived, and the label. Here the label is invented by a rule and some chance. In real life it arrives later, when a customer disputes a payment."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT amount, is_foreign, is_online, card_payments_so_far, card_countries_used, is_fraud\nFROM payment_features\nLIMIT 20",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Know what you have",
+      "text": "A model is only as trustworthy as its training data. The catalog says what each feature is, and the Pipeline page shows where it comes from.",
+      "stage": "govern"
+    },
+    {
+      "type": "note",
+      "title": "The feature table, described",
+      "text": "Columns, types and the key. An agent or a colleague starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE payment_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "How much of it is fraud",
+      "text": "A quick look at the label before training. If this were 0 or 100 percent, no model could learn anything."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT is_fraud, COUNT(*) AS payments, AVG(amount) AS average_amount\nFROM payment_features$lake\nGROUP BY is_fraud",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Rules the training data must keep",
+      "text": "A model trained on broken data is a broken model. These rules are checked again and again while this notebook is open, and a broken one turns red."
+    },
+    {
+      "type": "expect",
+      "table": "payment_features",
+      "every": 20,
+      "rules": [
+        "payment_id is unique",
+        "amount between 0 and 3000",
+        "is_fraud in 0, 1",
+        "card_payments_so_far is not null",
+        "rows keep arriving",
+        "lake is fresh within 90 seconds"
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Hand the current state to a model",
+      "text": "Serving is not only dashboards. Here the consumer is a model: it learns from the lake, then reads every new payment from the live part and writes its verdict back as one more table.",
+      "stage": "serve"
+    },
+    {
+      "type": "note",
+      "title": "Train on the lake",
+      "text": "This reads the history from the lake and fits a small model (logistic regression) right here in your browser. It holds one fifth of the rows back to check itself. Train again later and it has more history to learn from."
+    },
+    {
+      "type": "train",
+      "table": "payment_features",
+      "label": "is_fraud",
+      "features": [
+        {
+          "col": "amount",
+          "label": "Amount"
+        },
+        {
+          "col": "is_foreign",
+          "label": "Paid abroad"
+        },
+        {
+          "col": "is_online",
+          "label": "Online shop"
+        },
+        {
+          "col": "is_travel",
+          "label": "Travel"
+        },
+        {
+          "col": "card_payments_so_far",
+          "label": "Payments on this card so far"
+        },
+        {
+          "col": "card_countries_used",
+          "label": "Countries this card was used in"
+        },
+        {
+          "col": "card_largest_payment",
+          "label": "Largest payment on this card so far"
+        }
+      ],
+      "limit": 5000,
+      "kind": "classify",
+      "labels": {
+        "noun": "payments",
+        "share": "of them were fraud",
+        "precision": "of what it flags is fraud",
+        "recall": "of all fraud it catches",
+        "positive": "were fraud",
+        "flagged": "flagged",
+        "up": "raises the risk",
+        "down": "lowers the risk"
+      }
+    },
+    {
+      "type": "note",
+      "title": "Deploy it as a pipeline",
+      "text": "The model is small enough to write as one SQL expression. Deploying it starts a Flink job that scores every payment as it arrives and writes the result into a new table. Train again and deploy again, and the job is replaced."
+    },
+    {
+      "type": "deploy",
+      "source": "payment_features",
+      "target": "payment_scores",
+      "job": "sinc-ml-model",
+      "columns": [
+        [
+          "payment_id",
+          "BIGINT"
+        ],
+        [
+          "card_id",
+          "INT"
+        ],
+        [
+          "amount",
+          "DOUBLE"
+        ],
+        [
+          "is_fraud",
+          "INT"
+        ]
+      ],
+      "key": "payment_id",
+      "kind": "classify",
+      "output": "score"
+    },
+    {
+      "type": "note",
+      "title": "Watch the model work",
+      "text": "Every new payment gets a score between 0 and 1 the moment it arrives. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT payment_id, card_id, amount, score, flagged\nFROM payment_scores",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "Is it any good, on live data",
+      "text": "Of the payments the model flagged, how many were fraud? And how many did it miss? Run it a few times: this is the model being judged on payments it has never seen."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT flagged, COUNT(*) AS payments, SUM(is_fraud) AS were_fraud\nFROM payment_scores\nGROUP BY flagged",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "The riskiest payments right now",
+      "text": "What the fraud team would look at first. The same table answers a single lookup for an application, and an AI agent can ask for it through the Agents page."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT payment_id, card_id, amount, score\nFROM payment_scores\nORDER BY score DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "Open Pipeline to see the model as one more job at the end of the flow. Then change the threshold, train again, or write your own features."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "group": "ml",
+  "experiments": {
+    "follow": {
+      "title": "Make a payment and follow it to its score",
+      "button": "Make the payment",
+      "thing": "payment",
+      "fields": [
+        {
+          "name": "card_id",
+          "label": "Card number",
+          "type": "number",
+          "min": 1,
+          "max": 299,
+          "step": 1,
+          "value": 42
+        },
+        {
+          "name": "amount",
+          "label": "Amount",
+          "type": "number",
+          "min": 1,
+          "max": 3000,
+          "step": 0.01,
+          "value": 2650
+        },
+        {
+          "name": "merchant",
+          "label": "Where",
+          "type": "select",
+          "options": [
+            "grocer",
+            "fuel",
+            "electronics",
+            "travel",
+            "restaurant",
+            "online_shop"
+          ],
+          "value": "online_shop"
+        },
+        {
+          "name": "country",
+          "label": "Country",
+          "type": "select",
+          "options": [
+            "DE",
+            "FR",
+            "NL",
+            "US",
+            "BR",
+            "SG"
+          ],
+          "value": "BR"
+        }
+      ],
+      "insert": "INSERT INTO payments (payment_id, card_id, merchant, country, amount)\nVALUES ({id}, {card_id}, '{merchant}', '{country}', CAST({amount} AS DOUBLE))",
+      "stops": [
+        {
+          "label": "Written to Fluss",
+          "sub": "the table payments",
+          "sql": "SELECT payment_id FROM payments WHERE payment_id = {id}",
+          "say": "Your payment is a row in a table now."
+        },
+        {
+          "label": "Turned into features",
+          "sub": "the table payment_features",
+          "sql": "SELECT card_payments_so_far, card_countries_used FROM payment_features WHERE payment_id = {id}",
+          "say": "Flink looked the card up: {card_payments_so_far} payments so far, in {card_countries_used} countries."
+        },
+        {
+          "label": "Scored by the model",
+          "sub": "the table payment_scores",
+          "sql": "SELECT score, flagged FROM payment_scores WHERE payment_id = {id}",
+          "optional": "The model is not deployed yet. Train and deploy it in the notebook, then try again.",
+          "say": "Score {score}. Flagged: {flagged} (1 means yes)."
+        },
+        {
+          "label": "In the lake",
+          "sub": "Paimon files on object storage",
+          "sql": "SELECT payment_id FROM payment_features$lake WHERE payment_id = {id}",
+          "slow": true,
+          "say": "Your payment is part of the history the next training will read."
+        }
+      ]
+    },
+    "xray": {
+      "tables": [
+        "payment_features",
+        "payments",
+        "payment_scores"
+      ]
+    }
+  }
+}

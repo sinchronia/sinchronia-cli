@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Release files written by `make build` (scripts/build.sh); CI rebuilds them.
+dist/
+
+# Python bytecode from share/agent/server.py and the tests
+__pycache__/
+*.py[cod]
+
+# Local Python environments (for PyYAML, which the tests need)
+.venv/
+venv/
+
+# Archives and checksums made by hand outside dist/
+*.tar.gz
+*.sha256
+
+# Logs and local environment overrides
+*.log
+.env
+.env.*
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Git worktrees
+.worktrees/

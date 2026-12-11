@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+# Lint, test and build on every pull request and on every push to main.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make lint
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+      # scripts/test needs bats.
+      - run: python -m pip install -r tests/requirements.txt
+      - name: Install bats
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install bats-core; else sudo apt-get install -y -q bats; fi
+      # On macOS the tests run sinc with /bin/bash, the bash 3.2 a stock Mac has,
+      # whatever bash comes first on the runner's PATH.
+      - run: make test
+        env:
+          SINC_TEST_BASH: ${{ runner.os == 'macOS' && '/bin/bash' || '' }}
+
+  build:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sinc-dist
+          path: dist/
+          retention-days: 14

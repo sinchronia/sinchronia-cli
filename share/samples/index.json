@@ -1,0 +1,14 @@
+[
+  {
+    "file": "coffee_orders.csv",
+    "title": "Coffee orders",
+    "about": "120 orders from five cities",
+    "key": "order_id"
+  },
+  {
+    "file": "bike_stations.csv",
+    "title": "Bike stations",
+    "about": "30 stations with docks and bikes",
+    "key": "station_id"
+  }
+]

@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: ml (features to model)
+-- Card payments flow in. Flink keeps features per card current and logs, with every
+-- payment, the features as they were at that moment. A model is trained on that
+-- history in the lake and then deployed from the workbench as one more Flink job.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_card_payment (
+    `payment_id` BIGINT,
+    `card_id` INT,
+    `merchant` STRING,
+    `country` STRING,
+    `amount` DOUBLE
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.payment_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.card_id.expression' = '#{number.numberBetween ''1'',''300''}',
+    'fields.merchant.expression' = '#{regexify ''(grocer|fuel|electronics|travel|restaurant|online_shop){1}''}',
+    'fields.country.expression' = '#{regexify ''(DE|DE|DE|FR|NL|US|BR|SG){1}''}',
+    'fields.amount.expression' = '#{number.randomDouble ''2'',''1'',''3000''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS payments (
+    `payment_id` BIGINT,
+    `card_id` INT,
+    `merchant` STRING,
+    `country` STRING,
+    `amount` DOUBLE,
+    `ptime` AS PROCTIME(),
+    PRIMARY KEY (`payment_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-ml-main';
+INSERT INTO payments SELECT * FROM `default_catalog`.`default_database`.source_card_payment;
+
+-- Features per card, always current.
+CREATE TABLE IF NOT EXISTS card_features (
+    `card_id` INT NOT NULL,
+    `payments_so_far` BIGINT,
+    `countries_used` BIGINT,
+    `largest_payment` DOUBLE,
+    PRIMARY KEY (`card_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-ml-cards';
+INSERT INTO card_features
+SELECT COALESCE(card_id, 0), COUNT(*), COUNT(DISTINCT country), MAX(amount)
+FROM payments
+GROUP BY COALESCE(card_id, 0);
+
+-- Every payment with the features of its card as they were when it arrived, plus the
+-- label. This is the training set. The label is invented here by a rule and some
+-- chance; in real life it arrives later, when a customer disputes a payment.
+CREATE TABLE IF NOT EXISTS payment_features (
+    `payment_id` BIGINT,
+    `card_id` INT,
+    `amount` DOUBLE,
+    `is_foreign` INT,
+    `is_online` INT,
+    `is_travel` INT,
+    `card_payments_so_far` BIGINT,
+    `card_countries_used` BIGINT,
+    `card_largest_payment` DOUBLE,
+    `is_fraud` INT,
+    PRIMARY KEY (`payment_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-ml-summary';
+INSERT INTO payment_features
+SELECT p.payment_id,
+       p.card_id,
+       p.amount,
+       CASE WHEN p.country <> 'DE' THEN 1 ELSE 0 END,
+       CASE WHEN p.merchant = 'online_shop' THEN 1 ELSE 0 END,
+       CASE WHEN p.merchant = 'travel' THEN 1 ELSE 0 END,
+       COALESCE(c.payments_so_far, 0),
+       COALESCE(c.countries_used, 0),
+       COALESCE(c.largest_payment, 0),
+       CASE WHEN RAND() < 0.01
+                 + CASE WHEN p.country <> 'DE' AND p.amount > 2200 THEN 0.5 ELSE 0 END
+                 + CASE WHEN p.merchant = 'online_shop' AND p.amount > 2000 THEN 0.3 ELSE 0 END
+                 + CASE WHEN p.merchant = 'travel' AND p.country <> 'DE' THEN 0.06 ELSE 0 END
+            THEN 1 ELSE 0 END
+FROM payments p
+LEFT JOIN card_features FOR SYSTEM_TIME AS OF `p`.`ptime` AS `c`
+    ON p.card_id = c.card_id;
+
+RESET 'pipeline.name';

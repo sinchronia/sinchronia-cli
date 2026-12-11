@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Feature request
+description: An idea to make sinc better.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How could sinc help? A command, a button in the workbench, a change to the docs, anything.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried
+      description: Other ways you tried, or how you work around it now.
+  - type: checkboxes
+    id: open-source
+    attributes:
+      label: Open source only
+      description: sinc only starts open source software, from its official source.
+      options:
+        - label: My idea fits this rule.
+          required: true

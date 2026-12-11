@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: __NAME__
+-- Your own demo. Change the columns, the generator and the summary to tell your story.
+-- Rules that keep it working with sinc:
+--   * every job gets a name that starts with sinc-__NAME__- (SET 'pipeline.name')
+--   * the first job is called sinc-__NAME__-main
+--   * every statement can run twice (IF NOT EXISTS), because starting a demo runs this file again
+--   * put backticks around column names, so a reserved word of Flink SQL cannot trip you up
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+-- Invented rows. Ten every second.
+CREATE TEMPORARY TABLE IF NOT EXISTS source___NAME___event (
+    `event_id` BIGINT,
+    `kind` STRING,
+    `amount` DOUBLE
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '10',
+    'fields.event_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.kind.expression' = '#{regexify ''(small|medium|large){1}''}',
+    'fields.amount.expression' = '#{number.randomDouble ''2'',''1'',''500''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+-- The table that collects every row, live and in the lake.
+CREATE TABLE IF NOT EXISTS __NAME___events (
+    `event_id` BIGINT,
+    `kind` STRING,
+    `amount` DOUBLE,
+    PRIMARY KEY (`event_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-__NAME__-main';
+INSERT INTO __NAME___events SELECT * FROM `default_catalog`.`default_database`.source___NAME___event;
+
+-- A summary that Flink keeps current.
+CREATE TABLE IF NOT EXISTS __NAME___by_kind (
+    `kind` STRING NOT NULL,
+    `event_count` BIGINT,
+    `total_amount` DOUBLE,
+    PRIMARY KEY (`kind`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-__NAME__-summary';
+INSERT INTO __NAME___by_kind
+SELECT COALESCE(kind, 'unknown'), COUNT(*), SUM(amount)
+FROM __NAME___events
+GROUP BY COALESCE(kind, 'unknown');
+
+RESET 'pipeline.name';

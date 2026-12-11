@@ -1,0 +1,168 @@
+{
+  "id": "iot",
+  "title": "Sensors",
+  "blurb": "Temperature readings from machines, plus the state of each device",
+  "demo": "iot",
+  "prefix": "sinc-iot-",
+  "marker": "sinc-iot-main",
+  "tables": [
+    "sensor_readings",
+    "device_status"
+  ],
+  "lake": [
+    "sensor_readings",
+    "device_status"
+  ],
+  "main": "sensor_readings",
+  "jobs": {
+    "sinc-iot-main": {
+      "verb": "load",
+      "reads": [
+        "source_reading"
+      ],
+      "lookups": [],
+      "writes": [
+        "sensor_readings"
+      ],
+      "gen": [
+        "source_reading"
+      ]
+    },
+    "sinc-iot-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "sensor_readings"
+      ],
+      "lookups": [],
+      "writes": [
+        "device_status"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "Machines report their temperature. Every reading lands in a table, and Flink keeps one row per device with its current state. Work through the cells from top to bottom: each one runs a real query."
+    },
+    {
+      "type": "note",
+      "stage": "capture",
+      "title": "Where changes come in",
+      "text": "Temperature readings enter the Streamhouse here. In this sandbox a generator invents them. In a real system they come from machines, through a gateway or a message broker."
+    },
+    {
+      "type": "note",
+      "title": "Watch rows arrive",
+      "text": "This is an ordinary table, and you are about to read it live. Rows show up as Flink writes them. No topic to subscribe to, no consumer to write. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT reading_id, device_id, site, temperature\nFROM sensor_readings",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "stage": "transport",
+      "title": "One table, live and in the lake",
+      "text": "Fluss carries every change the moment it happens and keeps it as a table. Fresh rows sit in the live part. Older rows move into open lake files on object storage. Both read as one table."
+    },
+    {
+      "type": "note",
+      "title": "Ask only the lake",
+      "text": "Same table, with $lake added. Now you only get rows that were already tiered into Apache Paimon files on object storage. Any engine that reads Paimon can read these files without Fluss."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS readings_in_lake\nFROM sensor_readings$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Ask the whole table",
+      "text": "Drop $lake and count again. The number is higher, because Fluss adds the rows that are still only in the live part. Lake files plus live rows, read as one table: that is the Streamhouse."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS readings_total\nFROM sensor_readings",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "transform",
+      "title": "Answers that keep themselves current",
+      "text": "Flink works on every row as it arrives: joining, enriching, summing up. The results are tables too, and they are never stale."
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "Flink keeps one row per device with its latest state. Run it twice a few seconds apart. The numbers move, and nobody scheduled a refresh."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT device_id, readings, avg_temperature, max_temperature\nFROM device_status\nORDER BY max_temperature DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "govern",
+      "title": "Know what you have",
+      "text": "One catalog lists every table with its columns and its key. The Pipeline page shows where each table comes from, and the lake keeps a record of every commit."
+    },
+    {
+      "type": "note",
+      "title": "What is in this table",
+      "text": "The catalog knows the columns, their types and the key. Anything that reads the table, a person or an agent, starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE device_status",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "See the lake commit",
+      "text": "Every commit to the lake is a snapshot. A new one lands about every 30 seconds, which is how fresh the lake part is. The live part covers the gap."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM sensor_readings$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "serve",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications ask for one row by its key. Analysts read the lake files with any engine that understands them. AI agents connect through the Agents page and ask in their own words."
+    },
+    {
+      "type": "note",
+      "title": "Find one row by its key",
+      "text": "Tables with a primary key answer point lookups directly, the way a database would. A maintenance app could ask for one machine and get its current state."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM device_status\nWHERE device_id = 7",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "That is the tour. Open Pipeline to see how the tables hang together, or switch to SQL and write your own queries. Snapshot reads what is there now. Live keeps reading."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "summary": "device_status",
+  "experiments": {
+    "xray": {
+      "tables": [
+        "sensor_readings"
+      ]
+    }
+  }
+}

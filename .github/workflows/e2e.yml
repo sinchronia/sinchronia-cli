@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# The end-to-end test: sinc on real Docker, with real Flink, Fluss and Paimon.
+# The other tests use stand-ins, and real Flink and Fluss have disagreed with
+# them before.
+#
+# Which demos run (scripts/e2e-pick.sh decides for pull requests):
+#   pull request   the pinned versions changed: all; sinc, shared runtime
+#                  files or the freshness dial changed: orders; a demo's SQL
+#                  changed: that demo; anything else: none, and the job is skipped
+#   weekly         all, to catch changes outside this repository (images,
+#                  the runner's Docker); a failure opens or updates an issue
+#   release        all, called from release.yml before anything is published;
+#                  release.yml publishes the dist/ this run tested
+#   by hand        the "demos" input
+# Every run also tests the Kafka connector and the freshness dial, whatever
+# the demos.
+name: e2e
+on:
+  pull_request:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      demos:
+        description: "Demos to run: orders, a list such as 'cdc fraud', or all"
+        type: string
+        default: orders
+  workflow_call:
+    inputs:
+      demos:
+        type: string
+        default: all
+permissions:
+  contents: read
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      demos: ${{ steps.pick.outputs.demos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT: ${{ inputs.demos }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) demos="$(bash scripts/e2e-pick.sh "$BASE" "$HEAD")" ;;
+            schedule) demos=all ;;
+            *) demos="$INPUT" ;;
+          esac
+          echo "demos=$demos" >> "$GITHUB_OUTPUT"
+          echo "Demos: ${demos:-none, nothing in this change needs the real stack}" >> "$GITHUB_STEP_SUMMARY"
+
+  # A skipped job counts as passed, so this can become a required check.
+  e2e:
+    needs: pick
+    if: needs.pick.outputs.demos != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Fluss stops writing above 85% disk use, and the runner's disk starts
+      # about 80% full. The script explains; it gives Docker a disk of its own.
+      - run: bash scripts/ci-docker-disk.sh
+      - run: make build
+      - name: Run the end-to-end test
+        env:
+          SINC_E2E_DEMOS: ${{ needs.pick.outputs.demos }}
+          SINC_E2E_HOME: ${{ runner.temp }}/sinc-e2e
+        run: python3 -m unittest -v tests.e2e
+      # The files that passed. A release publishes these exact bytes instead of
+      # building again: a second build differs (tar and gzip keep timestamps).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/sinc-e2e/logs/
+          retention-days: 14
+
+  # The weekly run has nobody watching it, so a failure must leave a trace.
+  report:
+    needs: [pick, e2e]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create e2e --color B60205 --description "The weekly end-to-end test failed" 2>/dev/null || true
+          number="$(gh issue list --label e2e --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "It failed again: $RUN_URL"
+          else
+            gh issue create --label e2e --title "The weekly end-to-end test fails" --body "The weekly run of sinc on real Docker failed: $RUN_URL
+
+          Open the run, download the e2e-logs artifact and start with e2e-summary.txt. images.txt lists the exact images that ran, so a change upstream shows up as a new digest. Close this issue when the test passes again."
+          fi

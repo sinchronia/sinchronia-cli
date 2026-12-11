@@ -1,0 +1,61 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: logistics
+-- Generated data flows through Flink into Fluss tables that tier into the lake.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_scan (
+    `scan_id` BIGINT,
+    `parcel_id` INT,
+    `hub` STRING,
+    `status` STRING
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.scan_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.parcel_id.expression' = '#{number.numberBetween ''1'',''2000''}',
+    'fields.hub.expression' = '#{regexify ''(Hamburg|Rotterdam|Lyon|Milan|Madrid|Prague){1}''}',
+    'fields.status.expression' = '#{regexify ''(collected|in_transit|at_hub|out_for_delivery|delivered){1}''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS parcel_scans (
+    `scan_id` BIGINT,
+    `parcel_id` INT,
+    `hub` STRING,
+    `status` STRING,
+    PRIMARY KEY (`scan_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-logistics-main';
+INSERT INTO parcel_scans SELECT * FROM `default_catalog`.`default_database`.source_scan;
+
+-- Last on purpose: if this part fails, the rest of the demo still runs.
+CREATE TABLE IF NOT EXISTS parcel_status (
+    `parcel_id` INT NOT NULL,
+    `scans` BIGINT,
+    `last_hub` STRING,
+    `last_status` STRING,
+    PRIMARY KEY (`parcel_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-logistics-summary';
+INSERT INTO parcel_status
+SELECT COALESCE(parcel_id, 0), COUNT(*), LAST_VALUE(hub), LAST_VALUE(status)
+FROM parcel_scans
+GROUP BY COALESCE(parcel_id, 0);
+
+RESET 'pipeline.name';

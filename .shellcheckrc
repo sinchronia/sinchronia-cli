@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Functions are called indirectly through run_step and wait_for.
+disable=SC2329
+# The spinner frames string contains a backslash on purpose.
+disable=SC1003

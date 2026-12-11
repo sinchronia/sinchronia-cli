@@ -1,0 +1,31 @@
+station_id,name,city,docks,bikes_available
+1,"Harbour, Hamburg",Hamburg,12,1
+2,"Old Town, Hamburg",Hamburg,20,8
+3,"University, Hamburg",Hamburg,12,12
+4,"Central Station, Hamburg",Hamburg,16,8
+5,"Riverside, Hamburg",Hamburg,16,13
+6,"Market Square, Hamburg",Hamburg,20,12
+7,"Stadium, Hamburg",Hamburg,16,16
+8,"Tech Park, Hamburg",Hamburg,30,15
+9,"Museum Quarter, Hamburg",Hamburg,20,2
+10,"Lake Shore, Hamburg",Hamburg,20,1
+11,"Harbour, Copenhagen",Copenhagen,16,13
+12,"Old Town, Copenhagen",Copenhagen,12,4
+13,"University, Copenhagen",Copenhagen,12,10
+14,"Central Station, Copenhagen",Copenhagen,12,12
+15,"Riverside, Copenhagen",Copenhagen,20,2
+16,"Market Square, Copenhagen",Copenhagen,30,27
+17,"Stadium, Copenhagen",Copenhagen,16,2
+18,"Tech Park, Copenhagen",Copenhagen,20,3
+19,"Museum Quarter, Copenhagen",Copenhagen,24,0
+20,"Lake Shore, Copenhagen",Copenhagen,20,17
+21,"Harbour, Utrecht",Utrecht,24,8
+22,"Old Town, Utrecht",Utrecht,30,4
+23,"University, Utrecht",Utrecht,12,8
+24,"Central Station, Utrecht",Utrecht,16,3
+25,"Riverside, Utrecht",Utrecht,16,8
+26,"Market Square, Utrecht",Utrecht,12,2
+27,"Stadium, Utrecht",Utrecht,16,9
+28,"Tech Park, Utrecht",Utrecht,20,16
+29,"Museum Quarter, Utrecht",Utrecht,16,9
+30,"Lake Shore, Utrecht",Utrecht,24,16

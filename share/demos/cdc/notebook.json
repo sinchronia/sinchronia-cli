@@ -1,0 +1,168 @@
+{
+  "id": "cdc",
+  "title": "Shop database changes",
+  "blurb": "Price and stock changes from a shop, kept as the current state of every product",
+  "demo": "cdc",
+  "prefix": "sinc-cdc-",
+  "marker": "sinc-cdc-main",
+  "tables": [
+    "shop_products",
+    "stock_by_category"
+  ],
+  "lake": [
+    "shop_products",
+    "stock_by_category"
+  ],
+  "main": "shop_products",
+  "jobs": {
+    "sinc-cdc-main": {
+      "verb": "load",
+      "reads": [
+        "source_product_change"
+      ],
+      "lookups": [],
+      "writes": [
+        "shop_products"
+      ],
+      "gen": [
+        "source_product_change"
+      ]
+    },
+    "sinc-cdc-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "shop_products"
+      ],
+      "lookups": [],
+      "writes": [
+        "stock_by_category"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "A shop database changes prices and stock all day. This demo imitates that change stream (there is no real database in the sandbox) and keeps the current state of every product. Work through the cells from top to bottom: each one runs a real query."
+    },
+    {
+      "type": "note",
+      "stage": "capture",
+      "title": "Where changes come in",
+      "text": "Price and stock changes enter the Streamhouse here. This sandbox imitates the change stream. In a real system, change data capture reads it straight from the shop database."
+    },
+    {
+      "type": "note",
+      "title": "Watch changes arrive",
+      "text": "This table holds the current state of 50 products, and you are about to read it live. When a price or stock level changes, the row is replaced in front of you. The list stays 50 long. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT product_id, name, category, price, stock\nFROM shop_products",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "stage": "transport",
+      "title": "One table, live and in the lake",
+      "text": "Fluss carries every change the moment it happens and keeps it as a table. Fresh rows sit in the live part. Older rows move into open lake files on object storage. Both read as one table."
+    },
+    {
+      "type": "note",
+      "title": "Ask only the lake",
+      "text": "Same table, with $lake added. Now you only get rows that were already tiered into Apache Paimon files on object storage. Any engine that reads Paimon can read these files without Fluss."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS products_in_lake\nFROM shop_products$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Ask the whole table",
+      "text": "Drop $lake and count again. It is 50, however many changes have arrived: the table keeps one current row per product. Fluss merges the lake files with the newest changes to give you that answer."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS products_total\nFROM shop_products",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "transform",
+      "title": "Answers that keep themselves current",
+      "text": "Flink works on every row as it arrives: joining, enriching, summing up. The results are tables too, and they are never stale."
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "Stock and average price per category, kept current by Flink with every change. Updates do not add up wrongly: when a price changes, the old value is taken out and the new one put in."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT category, products, units_in_stock, average_price\nFROM stock_by_category\nORDER BY units_in_stock DESC",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "govern",
+      "title": "Know what you have",
+      "text": "One catalog lists every table with its columns and its key. The Pipeline page shows where each table comes from, and the lake keeps a record of every commit."
+    },
+    {
+      "type": "note",
+      "title": "What is in this table",
+      "text": "The catalog knows the columns, their types and the key. Anything that reads the table, a person or an agent, starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE stock_by_category",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "See the lake commit",
+      "text": "Every commit to the lake is a snapshot. A new one lands about every 30 seconds, which is how fresh the lake part is. The live part covers the gap."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM shop_products$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "serve",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications ask for one row by its key. Analysts read the lake files with any engine that understands them. AI agents connect through the Agents page and ask in their own words."
+    },
+    {
+      "type": "note",
+      "title": "Find one row by its key",
+      "text": "The shop front asks for one product and gets its current price and stock. A table with a primary key answers that directly."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM shop_products\nWHERE product_id = 7",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "That is the tour. Open Pipeline to see how the tables hang together, or switch to SQL and write your own queries. Snapshot reads what is there now. Live keeps reading."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "summary": "stock_by_category",
+  "experiments": {
+    "xray": {
+      "tables": [
+        "shop_products"
+      ]
+    }
+  }
+}

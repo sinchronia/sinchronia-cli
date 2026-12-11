@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: mlparcels
+-- Shipments flow in.
+-- Flink keeps features per route current and logs them with every shipment.
+-- A model learns how many hours a delivery takes.
+-- The model is trained on that history in the lake and then deployed from the workbench
+-- as one more Flink job.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_shipment (
+    `shipment_id` BIGINT,
+    `route_id` INT,
+    `distance_km` INT,
+    `parcels_in_van` INT,
+    `service` STRING,
+    `weather` STRING
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.shipment_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.route_id.expression' = '#{number.numberBetween ''1'',''60''}',
+    'fields.distance_km.expression' = '#{number.numberBetween ''5'',''900''}',
+    'fields.parcels_in_van.expression' = '#{number.numberBetween ''1'',''120''}',
+    'fields.service.expression' = '#{regexify ''(standard|standard|standard|express){1}''}',
+    'fields.weather.expression' = '#{regexify ''(clear|clear|clear|rain|rain|snow){1}''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS shipments (
+    `shipment_id` BIGINT,
+    `route_id` INT,
+    `distance_km` INT,
+    `parcels_in_van` INT,
+    `service` STRING,
+    `weather` STRING,
+    `ptime` AS PROCTIME(),
+    PRIMARY KEY (`shipment_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlparcels-main';
+INSERT INTO shipments SELECT * FROM `default_catalog`.`default_database`.source_shipment;
+
+-- Features per route, always current.
+CREATE TABLE IF NOT EXISTS route_features (
+    `route_id` INT NOT NULL,
+    `shipments_so_far` BIGINT,
+    `avg_distance_km` DOUBLE,
+    PRIMARY KEY (`route_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlparcels-cards';
+INSERT INTO route_features
+SELECT COALESCE(route_id, 0), COUNT(*), AVG(CAST(distance_km AS DOUBLE))
+FROM shipments
+GROUP BY COALESCE(route_id, 0);
+
+-- Every shipment with the features of its route as they were when it arrived, plus the label.
+-- This is the training set.
+-- The label is invented here by a formula and some chance; in real life it is known
+-- once the parcel has been handed over.
+CREATE TABLE IF NOT EXISTS shipment_features (
+    `shipment_id` BIGINT,
+    `route_id` INT,
+    `distance_km` INT,
+    `parcels_in_van` INT,
+    `is_express` INT,
+    `is_rain` INT,
+    `is_snow` INT,
+    `route_shipments_so_far` BIGINT,
+    `route_avg_distance_km` DOUBLE,
+    `hours_taken` DOUBLE,
+    PRIMARY KEY (`shipment_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlparcels-summary';
+INSERT INTO shipment_features
+SELECT p.shipment_id,
+       p.route_id,
+       p.distance_km,
+       p.parcels_in_van,
+       CASE WHEN p.service = 'express' THEN 1 ELSE 0 END,
+       CASE WHEN p.weather = 'rain' THEN 1 ELSE 0 END,
+       CASE WHEN p.weather = 'snow' THEN 1 ELSE 0 END,
+       COALESCE(c.shipments_so_far, 0),
+       COALESCE(c.avg_distance_km, 0),
+       2.0 + p.distance_km * 0.03 + p.parcels_in_van * 0.04
+           + CASE WHEN p.weather = 'rain' THEN 1.5 WHEN p.weather = 'snow' THEN 4.0 ELSE 0 END
+           - CASE WHEN p.service = 'express' THEN 2.0 ELSE 0 END
+           + RAND() * 3.0
+FROM shipments p
+LEFT JOIN route_features FOR SYSTEM_TIME AS OF `p`.`ptime` AS `c`
+    ON p.route_id = c.route_id;
+
+RESET 'pipeline.name';

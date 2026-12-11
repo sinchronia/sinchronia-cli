@@ -1,0 +1,61 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: iot
+-- Generated data flows through Flink into Fluss tables that tier into the lake.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_reading (
+    `reading_id` BIGINT,
+    `device_id` INT,
+    `site` STRING,
+    `temperature` DOUBLE
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.reading_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.device_id.expression' = '#{number.numberBetween ''1'',''40''}',
+    'fields.site.expression' = '#{regexify ''(Hamburg|Munich|Lyon|Osaka){1}''}',
+    'fields.temperature.expression' = '#{number.randomDouble ''1'',''15'',''95''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS sensor_readings (
+    `reading_id` BIGINT,
+    `device_id` INT,
+    `site` STRING,
+    `temperature` DOUBLE,
+    PRIMARY KEY (`reading_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-iot-main';
+INSERT INTO sensor_readings SELECT * FROM `default_catalog`.`default_database`.source_reading;
+
+-- Last on purpose: if this part fails, the rest of the demo still runs.
+CREATE TABLE IF NOT EXISTS device_status (
+    `device_id` INT NOT NULL,
+    `readings` BIGINT,
+    `avg_temperature` DOUBLE,
+    `max_temperature` DOUBLE,
+    PRIMARY KEY (`device_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-iot-summary';
+INSERT INTO device_status
+SELECT COALESCE(device_id, 0), COUNT(*), AVG(temperature), MAX(temperature)
+FROM sensor_readings
+GROUP BY COALESCE(device_id, 0);
+
+RESET 'pipeline.name';

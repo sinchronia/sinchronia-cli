@@ -1,0 +1,168 @@
+{
+  "id": "logistics",
+  "title": "Logistics tracking",
+  "blurb": "Parcel scans across hubs, plus where every parcel is right now",
+  "demo": "logistics",
+  "prefix": "sinc-logistics-",
+  "marker": "sinc-logistics-main",
+  "tables": [
+    "parcel_scans",
+    "parcel_status"
+  ],
+  "lake": [
+    "parcel_scans",
+    "parcel_status"
+  ],
+  "main": "parcel_scans",
+  "jobs": {
+    "sinc-logistics-main": {
+      "verb": "load",
+      "reads": [
+        "source_scan"
+      ],
+      "lookups": [],
+      "writes": [
+        "parcel_scans"
+      ],
+      "gen": [
+        "source_scan"
+      ]
+    },
+    "sinc-logistics-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "parcel_scans"
+      ],
+      "lookups": [],
+      "writes": [
+        "parcel_status"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "Parcels are scanned as they move between hubs. Every scan lands in a table, and Flink keeps the current hub and status of every parcel. Work through the cells from top to bottom: each one runs a real query."
+    },
+    {
+      "type": "note",
+      "stage": "capture",
+      "title": "Where changes come in",
+      "text": "Parcel scans enter the Streamhouse here. In this sandbox a generator invents them. In a real system they come from the scanners at every hub."
+    },
+    {
+      "type": "note",
+      "title": "Watch rows arrive",
+      "text": "This is an ordinary table, and you are about to read it live. Rows show up as Flink writes them. No topic to subscribe to, no consumer to write. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT scan_id, parcel_id, hub, status\nFROM parcel_scans",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "stage": "transport",
+      "title": "One table, live and in the lake",
+      "text": "Fluss carries every change the moment it happens and keeps it as a table. Fresh rows sit in the live part. Older rows move into open lake files on object storage. Both read as one table."
+    },
+    {
+      "type": "note",
+      "title": "Ask only the lake",
+      "text": "Same table, with $lake added. Now you only get rows that were already tiered into Apache Paimon files on object storage. Any engine that reads Paimon can read these files without Fluss."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS scans_in_lake\nFROM parcel_scans$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Ask the whole table",
+      "text": "Drop $lake and count again. The number is higher, because Fluss adds the rows that are still only in the live part. Lake files plus live rows, read as one table: that is the Streamhouse."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS scans_total\nFROM parcel_scans",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "transform",
+      "title": "Answers that keep themselves current",
+      "text": "Flink works on every row as it arrives: joining, enriching, summing up. The results are tables too, and they are never stale."
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "One row per parcel with its latest hub and status, kept current by Flink as scans arrive. This is the table behind a \"where is my parcel\" page. Run it twice and watch parcels move."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT parcel_id, scans, last_hub, last_status\nFROM parcel_status\nORDER BY scans DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "govern",
+      "title": "Know what you have",
+      "text": "One catalog lists every table with its columns and its key. The Pipeline page shows where each table comes from, and the lake keeps a record of every commit."
+    },
+    {
+      "type": "note",
+      "title": "What is in this table",
+      "text": "The catalog knows the columns, their types and the key. Anything that reads the table, a person or an agent, starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE parcel_status",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "See the lake commit",
+      "text": "Every commit to the lake is a snapshot. A new one lands about every 30 seconds, which is how fresh the lake part is. The live part covers the gap."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM parcel_scans$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "serve",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications ask for one row by its key. Analysts read the lake files with any engine that understands them. AI agents connect through the Agents page and ask in their own words."
+    },
+    {
+      "type": "note",
+      "title": "Find one row by its key",
+      "text": "A customer types in a tracking number. A table with a primary key answers for exactly that parcel, with the state as of this moment."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM parcel_status\nWHERE parcel_id = 1234",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "That is the tour. Open Pipeline to see how the tables hang together, or switch to SQL and write your own queries. Snapshot reads what is there now. Live keeps reading."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "summary": "parcel_status",
+  "experiments": {
+    "xray": {
+      "tables": [
+        "parcel_scans"
+      ]
+    }
+  }
+}

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# A Kafka broker for the end-to-end test (tests/e2e.py), never for users: sinc reads
+# the user's own Kafka and does not ship one. The test adds this file on top of sinc's
+# docker-compose.yml, in sinc's Compose project, so the broker joins sinc's network as
+# "kafka" and "sinc down" removes it with the rest.
+services:
+  kafka:
+    # The official image, pinned. Kafka 4 brokers still talk to the 3.x clients inside
+    # the pinned flink-sql-connector-kafka jar.
+    image: apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      # The address Flink's containers reach it at, on sinc's network.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"

@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: Apache-2.0
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+SET 'sql-client.execution.result-mode' = 'tableau';

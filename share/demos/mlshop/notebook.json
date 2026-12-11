@@ -1,0 +1,336 @@
+{
+  "id": "mlshop",
+  "group": "ml",
+  "title": "Model: who will buy",
+  "blurb": "Shop visits become features, a model learns which visits end in a purchase and spots likely buyers live",
+  "demo": "mlshop",
+  "prefix": "sinc-mlshop-",
+  "marker": "sinc-mlshop-main",
+  "tables": [
+    "visit_scores",
+    "shop_visits",
+    "visitor_features",
+    "visit_features"
+  ],
+  "lake": [
+    "shop_visits",
+    "visitor_features",
+    "visit_features",
+    "visit_scores"
+  ],
+  "main": "visit_features",
+  "summary": "visit_features",
+  "jobs": {
+    "sinc-mlshop-main": {
+      "verb": "load",
+      "reads": [
+        "source_shop_visit"
+      ],
+      "lookups": [],
+      "writes": [
+        "shop_visits"
+      ],
+      "gen": [
+        "source_shop_visit"
+      ]
+    },
+    "sinc-mlshop-cards": {
+      "verb": "aggregate",
+      "reads": [
+        "shop_visits"
+      ],
+      "lookups": [],
+      "writes": [
+        "visitor_features"
+      ],
+      "gen": []
+    },
+    "sinc-mlshop-summary": {
+      "verb": "features",
+      "reads": [
+        "shop_visits"
+      ],
+      "lookups": [
+        "visitor_features"
+      ],
+      "writes": [
+        "visit_features"
+      ],
+      "gen": []
+    },
+    "sinc-mlshop-model": {
+      "verb": "score",
+      "reads": [
+        "visit_features"
+      ],
+      "lookups": [],
+      "writes": [
+        "visit_scores"
+      ],
+      "gen": [],
+      "deployed": "workbench"
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "A web shop wants to know which visitor is about to buy while they are still on the site. This notebook goes the whole way: visits come in, Flink turns them into features, a model learns from the history in the lake, and then gives every new visit a likelihood to buy the moment it arrives. Work through the cells from top to bottom."
+    },
+    {
+      "type": "note",
+      "title": "Where changes come in",
+      "text": "Visits to the shop enter the Streamhouse here, 20 every second: pages viewed, time on the site, device and where the visitor came from. In a real system these are events sent by the website.",
+      "stage": "capture"
+    },
+    {
+      "type": "note",
+      "title": "Watch visits arrive",
+      "text": "An ordinary table, read live. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT visit_id, visitor_id, pages_viewed, seconds_on_site, device, came_from\nFROM shop_visits",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "One table, live and in the lake",
+      "text": "Fluss keeps every visit as a table. Fresh rows sit in the live part, older rows move into open lake files. The lake part is what a model can learn from: it is history, and it does not move while you train.",
+      "stage": "transport"
+    },
+    {
+      "type": "note",
+      "title": "How much history is in the lake",
+      "text": "Only the rows that were already tiered into Apache Paimon files. This is the training set, and it grows every 30 seconds."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS visits_in_lake\nFROM visit_features$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "And how much there is in total",
+      "text": "Lake plus live. The difference is what arrived since the last commit."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS visits_total\nFROM visit_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Features that keep themselves current",
+      "text": "Flink turns raw visits into features. One job keeps a row per visitor up to date. A second job writes, for every visit, what its visitor looked like at that moment. Nothing is recomputed at night, and a model never sees features from the future.",
+      "stage": "transform"
+    },
+    {
+      "type": "note",
+      "title": "Features per visitor",
+      "text": "How often each visitor came and how many pages they usually view. Run it twice: the numbers move."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT visitor_id, visits_so_far, avg_pages\nFROM visitor_features\nORDER BY visits_so_far DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Every visit with its features",
+      "text": "This is the table a data scientist asks for: one row per visit, the features as they were when it arrived, and the label. Here the label says whether the visit ended in a purchase, and it is invented by a rule and some chance. In real life it comes from the checkout."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT pages_viewed, seconds_on_site, is_desktop, from_email, visitor_visits_so_far, bought\nFROM visit_features\nLIMIT 20",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Know what you have",
+      "text": "A model is only as trustworthy as its training data. The catalog says what each feature is, and the Pipeline page shows where it comes from.",
+      "stage": "govern"
+    },
+    {
+      "type": "note",
+      "title": "The feature table, described",
+      "text": "Columns, types and the key. An agent or a colleague starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE visit_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "How many visits end in a purchase",
+      "text": "A quick look at the label before training. If it were the same for every row, no model could learn anything."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT bought, COUNT(*) AS visits, AVG(CAST(pages_viewed AS DOUBLE)) AS average_pages\nFROM visit_features$lake\nGROUP BY bought",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Rules the training data must keep",
+      "text": "A model trained on broken data is a broken model. These rules are checked again and again while this notebook is open, and a broken one turns red."
+    },
+    {
+      "type": "expect",
+      "table": "visit_features",
+      "every": 20,
+      "rules": [
+        "visit_id is unique",
+        "pages_viewed between 1 and 30",
+        "bought in 0, 1",
+        "visitor_visits_so_far is not null",
+        "rows keep arriving",
+        "lake is fresh within 90 seconds"
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Hand the current state to a model",
+      "text": "Serving is not only dashboards. Here the consumer is a model: it learns from the lake, then reads every new visit from the live part and writes a likelihood to buy back as one more table.",
+      "stage": "serve"
+    },
+    {
+      "type": "note",
+      "title": "Train on the lake",
+      "text": "This reads the history from the lake and fits a small model (logistic regression) right here in your browser. It holds one fifth of the rows back to check itself. Train again later and it has more history to learn from."
+    },
+    {
+      "type": "train",
+      "kind": "classify",
+      "table": "visit_features",
+      "label": "bought",
+      "features": [
+        {
+          "col": "pages_viewed",
+          "label": "Pages viewed"
+        },
+        {
+          "col": "seconds_on_site",
+          "label": "Time on the site"
+        },
+        {
+          "col": "is_desktop",
+          "label": "On a desktop"
+        },
+        {
+          "col": "from_email",
+          "label": "Came from an email"
+        },
+        {
+          "col": "from_ad",
+          "label": "Came from an ad"
+        },
+        {
+          "col": "visitor_visits_so_far",
+          "label": "Earlier visits of this visitor"
+        },
+        {
+          "col": "visitor_avg_pages",
+          "label": "Pages this visitor usually views"
+        }
+      ],
+      "limit": 5000,
+      "labels": {
+        "noun": "visits",
+        "share": "of them ended in a purchase",
+        "precision": "of the buyers it picks really buy",
+        "recall": "of all buyers it spots",
+        "positive": "ended in a purchase",
+        "flagged": "picked as likely buyers",
+        "up": "makes a purchase more likely",
+        "down": "makes a purchase less likely"
+      }
+    },
+    {
+      "type": "note",
+      "title": "Deploy it as a pipeline",
+      "text": "The model is small enough to write as one SQL expression. Deploying it starts a Flink job that gives every visit a likelihood to buy as it arrives and writes the result into a new table. Train again and deploy again, and the job is replaced."
+    },
+    {
+      "type": "deploy",
+      "kind": "classify",
+      "output": "score",
+      "source": "visit_features",
+      "target": "visit_scores",
+      "job": "sinc-mlshop-model",
+      "key": "visit_id",
+      "columns": [
+        [
+          "visit_id",
+          "BIGINT"
+        ],
+        [
+          "visitor_id",
+          "INT"
+        ],
+        [
+          "pages_viewed",
+          "INT"
+        ],
+        [
+          "seconds_on_site",
+          "INT"
+        ],
+        [
+          "bought",
+          "INT"
+        ]
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Watch the model work",
+      "text": "Every new visit gets a likelihood to buy the moment it arrives. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT visit_id, visitor_id, pages_viewed, seconds_on_site, score, flagged\nFROM visit_scores",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "Is it any good, on live data",
+      "text": "Of the visits the model picked as likely buyers, how many really bought? And how many buyers did it miss? This is the model being judged on visits it has never seen."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT flagged, COUNT(*) AS visits, SUM(bought) AS ended_in_a_purchase\nFROM visit_scores\nGROUP BY flagged",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "The most likely buyers right now",
+      "text": "The visitors to make an offer to while they are still here. An application can look one visitor up, and an AI agent can ask through the Agents page."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT visitor_id, pages_viewed, seconds_on_site, score\nFROM visit_scores\nORDER BY score DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "Open Pipeline to see the model as one more job at the end of the flow. Then train again with more history, or write your own features."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "experiments": {
+    "xray": {
+      "tables": [
+        "visit_features",
+        "shop_visits",
+        "visit_scores"
+      ]
+    }
+  }
+}

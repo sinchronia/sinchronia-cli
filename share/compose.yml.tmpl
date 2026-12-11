@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+# Written by sinc @@SINC_VERSION@@ from share/compose.yml.tmpl. Edits are overwritten by the next "sinc up".
+services:
+  rustfs:
+    image: @@RUSTFS_IMAGE@@
+    ports:
+      - "127.0.0.1:@@S3_PORT@@:9000"
+      - "127.0.0.1:@@S3_CONSOLE_PORT@@:9001"
+    environment:
+      - RUSTFS_ACCESS_KEY=@@S3_KEY@@
+      - RUSTFS_SECRET_KEY=@@S3_SECRET@@
+      - RUSTFS_CONSOLE_ENABLE=true
+    volumes:
+      - rustfs-data:/data
+    command: /data
+  rustfs-init:
+    image: @@RUSTFS_RC_IMAGE@@
+    depends_on:
+      - rustfs
+    entrypoint: >
+      /bin/sh -c "
+      until rc alias set rustfs http://rustfs:9000 @@S3_KEY@@ @@S3_SECRET@@; do
+        echo 'Waiting for RustFS...';
+        sleep 1;
+      done;
+      rc mb --ignore-existing rustfs/fluss;
+      "
+  zookeeper:
+    restart: always
+    image: @@ZOOKEEPER_IMAGE@@
+  coordinator-server:
+    image: @@FLUSS_IMAGE@@
+    command: coordinatorServer
+    depends_on:
+      zookeeper:
+        condition: service_started
+      rustfs-init:
+        condition: service_completed_successfully
+    environment:
+      - |
+        FLUSS_PROPERTIES=
+        zookeeper.address: zookeeper:2181
+        bind.listeners: FLUSS://coordinator-server:9123
+        remote.data.dir: s3://fluss/remote-data
+        s3.endpoint: http://rustfs:9000
+        s3.access-key: @@S3_KEY@@
+        s3.secret-key: @@S3_SECRET@@
+        s3.region: us-east-1
+        s3.path-style-access: true
+        s3.assumed.role.arn: arn:aws:iam::000000000000:role/rustfsadmin
+        s3.assumed.role.sts.endpoint: http://rustfs:9000
+        datalake.enabled: true
+        datalake.format: paimon
+        datalake.paimon.metastore: filesystem
+        datalake.paimon.warehouse: s3://fluss/paimon
+        datalake.paimon.s3.endpoint: http://rustfs:9000
+        datalake.paimon.s3.access-key: @@S3_KEY@@
+        datalake.paimon.s3.secret-key: @@S3_SECRET@@
+        datalake.paimon.s3.path.style.access: true
+    volumes:
+      - ./lib/@@PAIMON_S3_JAR@@:/opt/fluss/plugins/paimon/@@PAIMON_S3_JAR@@:ro
+  tablet-server:
+    image: @@FLUSS_IMAGE@@
+    command: tabletServer
+    depends_on:
+      - coordinator-server
+    environment:
+      - |
+        FLUSS_PROPERTIES=
+        zookeeper.address: zookeeper:2181
+        bind.listeners: FLUSS://tablet-server:9123
+        data.dir: /tmp/fluss/data
+        remote.data.dir: s3://fluss/remote-data
+        s3.endpoint: http://rustfs:9000
+        s3.access-key: @@S3_KEY@@
+        s3.secret-key: @@S3_SECRET@@
+        s3.region: us-east-1
+        s3.path-style-access: true
+        s3.assumed.role.arn: arn:aws:iam::000000000000:role/rustfsadmin
+        s3.assumed.role.sts.endpoint: http://rustfs:9000
+        datalake.enabled: true
+        datalake.format: paimon
+        datalake.paimon.metastore: filesystem
+        datalake.paimon.warehouse: s3://fluss/paimon
+        datalake.paimon.s3.endpoint: http://rustfs:9000
+        datalake.paimon.s3.access-key: @@S3_KEY@@
+        datalake.paimon.s3.secret-key: @@S3_SECRET@@
+        datalake.paimon.s3.path.style.access: true
+    volumes:
+      - ./lib/@@PAIMON_S3_JAR@@:/opt/fluss/plugins/paimon/@@PAIMON_S3_JAR@@:ro
+  jobmanager:
+    image: @@FLINK_IMAGE@@
+    # Not published: the ui service is the only way to Flink's REST API from this machine.
+    entrypoint: ["/opt/flink/init_paimon.sh"]
+    command: ["jobmanager"]
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 2147483647
+        restart-strategy.fixed-delay.delay: 3 s
+        web.submit.enable: false
+    volumes:
+      - ./data:/opt/sinc/data:ro
+      - ./lib/@@KAFKA_JAR@@:/opt/flink/lib/@@KAFKA_JAR@@:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # The tiering job polls every second and logs each poll here, about 100 MB a day.
+    # Docker keeps at most 3 files of 20 MB of it.
+    logging:
+      options:
+        max-size: "20m"
+        max-file: "3"
+  taskmanager:
+    image: @@FLINK_IMAGE@@
+    depends_on:
+      - jobmanager
+    entrypoint: ["/opt/flink/init_paimon.sh"]
+    command: ["taskmanager"]
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 2147483647
+        restart-strategy.fixed-delay.delay: 3 s
+        taskmanager.numberOfTaskSlots: @@SLOTS@@
+        taskmanager.memory.process.size: 2048m
+        taskmanager.memory.task.off-heap.size: 128m
+    volumes:
+      - ./data:/opt/sinc/data:ro
+      - ./lib/@@KAFKA_JAR@@:/opt/flink/lib/@@KAFKA_JAR@@:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  sql-client:
+    image: @@FLINK_IMAGE@@
+    depends_on:
+      - jobmanager
+    entrypoint: ["/opt/flink/init_paimon.sh"]
+    command: ["/opt/sql-client/sql-client"]
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        rest.address: jobmanager
+    volumes:
+      - ./data:/opt/sinc/data:ro
+      - ./lib/@@KAFKA_JAR@@:/opt/flink/lib/@@KAFKA_JAR@@:ro
+      - ./sql:/opt/sinc/sql:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  sql-gateway:
+    image: @@FLINK_IMAGE@@
+    restart: always
+    depends_on:
+      - jobmanager
+    entrypoint: ["/opt/flink/init_paimon.sh"]
+    command: ["/opt/flink/bin/sql-gateway.sh", "start-foreground", "-Dsql-gateway.endpoint.rest.address=sql-gateway", "-Dsql-gateway.endpoint.rest.bind-address=0.0.0.0", "-Dsql-gateway.endpoint.rest.port=8083", "-Drest.address=jobmanager", "-Drest.port=8081", "-Djobmanager.rpc.address=jobmanager", "-Dexecution.target=remote"]
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        rest.address: jobmanager
+    volumes:
+      - ./data:/opt/sinc/data:ro
+      - ./lib/@@KAFKA_JAR@@:/opt/flink/lib/@@KAFKA_JAR@@:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  agent:
+    image: @@AGENT_IMAGE@@
+    restart: always
+    depends_on:
+      - sql-gateway
+    command: ["python", "-u", "/app/server.py"]
+    ports:
+      - "127.0.0.1:@@AGENT_PORT@@:8000"
+    environment:
+      - SINC_VERSION=@@SINC_VERSION@@
+      - SINC_GATEWAY=http://sql-gateway:8083
+      - SINC_FLINK=http://jobmanager:8081
+      - SINC_S3_KEY=@@S3_KEY@@
+      - SINC_S3_SECRET=@@S3_SECRET@@
+      - SINC_S3_ENDPOINT=http://rustfs:9000
+      - SINC_S3_BUCKET=fluss
+      - SINC_PUBLIC_PORT=@@AGENT_PORT@@
+    volumes:
+      - ./agent:/app:ro
+  ui:
+    image: @@UI_IMAGE@@
+    restart: always
+    depends_on:
+      - jobmanager
+      - rustfs
+      - agent
+    ports:
+      - "127.0.0.1:@@UI_PORT@@:80"
+      - "127.0.0.1:@@FLINK_PORT@@:8081"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./ui:/usr/share/nginx/html:ro
+volumes:
+  rustfs-data:

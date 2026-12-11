@@ -1,0 +1,332 @@
+{
+  "id": "mlparcels",
+  "group": "ml",
+  "title": "Model: delivery time",
+  "blurb": "Shipments become features, a model learns how long a delivery takes and gives every new shipment an estimate",
+  "demo": "mlparcels",
+  "prefix": "sinc-mlparcels-",
+  "marker": "sinc-mlparcels-main",
+  "tables": [
+    "shipment_estimates",
+    "shipments",
+    "route_features",
+    "shipment_features"
+  ],
+  "lake": [
+    "shipments",
+    "route_features",
+    "shipment_features",
+    "shipment_estimates"
+  ],
+  "main": "shipment_features",
+  "summary": "shipment_features",
+  "jobs": {
+    "sinc-mlparcels-main": {
+      "verb": "load",
+      "reads": [
+        "source_shipment"
+      ],
+      "lookups": [],
+      "writes": [
+        "shipments"
+      ],
+      "gen": [
+        "source_shipment"
+      ]
+    },
+    "sinc-mlparcels-cards": {
+      "verb": "aggregate",
+      "reads": [
+        "shipments"
+      ],
+      "lookups": [],
+      "writes": [
+        "route_features"
+      ],
+      "gen": []
+    },
+    "sinc-mlparcels-summary": {
+      "verb": "features",
+      "reads": [
+        "shipments"
+      ],
+      "lookups": [
+        "route_features"
+      ],
+      "writes": [
+        "shipment_features"
+      ],
+      "gen": []
+    },
+    "sinc-mlparcels-model": {
+      "verb": "estimate",
+      "reads": [
+        "shipment_features"
+      ],
+      "lookups": [],
+      "writes": [
+        "shipment_estimates"
+      ],
+      "gen": [],
+      "deployed": "workbench"
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "A parcel service wants to tell every customer how long their delivery will take, the moment it is booked. This notebook goes the whole way: shipments come in, Flink turns them into features, a model learns from the history in the lake, and then gives every new shipment an estimate in hours the moment it arrives. Work through the cells from top to bottom."
+    },
+    {
+      "type": "note",
+      "title": "Where changes come in",
+      "text": "Shipments enter the Streamhouse here, 20 every second: distance, how full the van is, the service and the weather. In a real system they come from the booking system.",
+      "stage": "capture"
+    },
+    {
+      "type": "note",
+      "title": "Watch shipments arrive",
+      "text": "An ordinary table, read live. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT shipment_id, route_id, distance_km, parcels_in_van, service, weather\nFROM shipments",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "One table, live and in the lake",
+      "text": "Fluss keeps every shipment as a table. Fresh rows sit in the live part, older rows move into open lake files. The lake part is what a model can learn from: it is history, and it does not move while you train.",
+      "stage": "transport"
+    },
+    {
+      "type": "note",
+      "title": "How much history is in the lake",
+      "text": "Only the rows that were already tiered into Apache Paimon files. This is the training set, and it grows every 30 seconds."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS shipments_in_lake\nFROM shipment_features$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "And how much there is in total",
+      "text": "Lake plus live. The difference is what arrived since the last commit."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS shipments_total\nFROM shipment_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Features that keep themselves current",
+      "text": "Flink turns raw shipments into features. One job keeps a row per route up to date. A second job writes, for every shipment, what its route looked like at that moment. Nothing is recomputed at night, and a model never sees features from the future.",
+      "stage": "transform"
+    },
+    {
+      "type": "note",
+      "title": "Features per route",
+      "text": "How many shipments each route has carried and how far they usually go. Run it twice: the numbers move."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT route_id, shipments_so_far, avg_distance_km\nFROM route_features\nORDER BY shipments_so_far DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Every shipment with its features",
+      "text": "This is the table a data scientist asks for: one row per shipment, the features as they were when it arrived, and the label. Here the label is how many hours the delivery took, and it is invented by a formula and some chance. In real life it is known once the parcel has been handed over."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT distance_km, parcels_in_van, is_express, is_snow, route_shipments_so_far, hours_taken\nFROM shipment_features\nLIMIT 20",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Know what you have",
+      "text": "A model is only as trustworthy as its training data. The catalog says what each feature is, and the Pipeline page shows where it comes from.",
+      "stage": "govern"
+    },
+    {
+      "type": "note",
+      "title": "The feature table, described",
+      "text": "Columns, types and the key. An agent or a colleague starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE shipment_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "How long deliveries take, with and without snow",
+      "text": "A quick look at the label before training. If it were the same for every row, no model could learn anything."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT is_snow, COUNT(*) AS shipments, AVG(hours_taken) AS average_hours\nFROM shipment_features$lake\nGROUP BY is_snow",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Rules the training data must keep",
+      "text": "A model trained on broken data is a broken model. These rules are checked again and again while this notebook is open, and a broken one turns red."
+    },
+    {
+      "type": "expect",
+      "table": "shipment_features",
+      "every": 20,
+      "rules": [
+        "shipment_id is unique",
+        "distance_km between 5 and 900",
+        "hours_taken is not null",
+        "is_snow in 0, 1",
+        "rows keep arriving",
+        "lake is fresh within 90 seconds"
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Hand the current state to a model",
+      "text": "Serving is not only dashboards. Here the consumer is a model: it learns from the lake, then reads every new shipment from the live part and writes an estimate in hours back as one more table.",
+      "stage": "serve"
+    },
+    {
+      "type": "note",
+      "title": "Train on the lake",
+      "text": "This reads the history from the lake and fits a small model (linear regression) right here in your browser. It holds one fifth of the rows back to check itself. Train again later and it has more history to learn from."
+    },
+    {
+      "type": "train",
+      "kind": "regress",
+      "table": "shipment_features",
+      "label": "hours_taken",
+      "features": [
+        {
+          "col": "distance_km",
+          "label": "Distance"
+        },
+        {
+          "col": "parcels_in_van",
+          "label": "Parcels in the van"
+        },
+        {
+          "col": "is_express",
+          "label": "Express service"
+        },
+        {
+          "col": "is_rain",
+          "label": "Rain"
+        },
+        {
+          "col": "is_snow",
+          "label": "Snow"
+        },
+        {
+          "col": "route_shipments_so_far",
+          "label": "Shipments on this route so far"
+        },
+        {
+          "col": "route_avg_distance_km",
+          "label": "Usual distance on this route"
+        }
+      ],
+      "limit": 5000,
+      "labels": {
+        "noun": "shipments",
+        "unit": "hours",
+        "up": "adds time",
+        "down": "saves time"
+      }
+    },
+    {
+      "type": "note",
+      "title": "Deploy it as a pipeline",
+      "text": "The model is small enough to write as one SQL expression. Deploying it starts a Flink job that gives every shipment an estimate in hours as it arrives and writes the result into a new table. Train again and deploy again, and the job is replaced."
+    },
+    {
+      "type": "deploy",
+      "kind": "regress",
+      "output": "estimated_hours",
+      "source": "shipment_features",
+      "target": "shipment_estimates",
+      "job": "sinc-mlparcels-model",
+      "key": "shipment_id",
+      "columns": [
+        [
+          "shipment_id",
+          "BIGINT"
+        ],
+        [
+          "route_id",
+          "INT"
+        ],
+        [
+          "distance_km",
+          "INT"
+        ],
+        [
+          "parcels_in_van",
+          "INT"
+        ],
+        [
+          "hours_taken",
+          "DOUBLE"
+        ]
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Watch the model work",
+      "text": "Every new shipment gets an estimate in hours the moment it arrives. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT shipment_id, route_id, distance_km, estimated_hours, hours_taken\nFROM shipment_estimates",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "Is it any good, on live data",
+      "text": "How far off is the estimate, on average, for shipments the model has never seen? Run it a few times. This is the model being judged on shipments it has never seen."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS shipments, AVG(ABS(estimated_hours - hours_taken)) AS typical_error_in_hours\nFROM shipment_estimates",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "The longest deliveries right now",
+      "text": "The shipments to warn customers about. An application can look one shipment up, and an AI agent can ask through the Agents page."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT shipment_id, route_id, distance_km, estimated_hours\nFROM shipment_estimates\nORDER BY estimated_hours DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "Open Pipeline to see the model as one more job at the end of the flow. Then train again with more history, or write your own features."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "experiments": {
+    "xray": {
+      "tables": [
+        "shipment_features",
+        "shipments",
+        "shipment_estimates"
+      ]
+    }
+  }
+}

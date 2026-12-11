@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# Push a tag like v1.2.0 to publish a release with the installer files.
+# A tag with a hyphen, like v1.1.0-rc.1, publishes a pre-release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+# Each job asks for what it needs. Only "release" can write to the repository.
+# "e2e" gets issues: write only because e2e.yml's weekly report job asks for it,
+# and GitHub checks that before the run. That job never runs from a release, and
+# e2e.yml limits its other jobs to contents: read.
+permissions:
+  contents: read
+jobs:
+  # Takes seconds, so a wrong tag or missing notes fail before the long e2e run.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag must match VERSION
+        run: test "v$(cat VERSION)" = "${GITHUB_REF_NAME}"
+      - name: CHANGELOG.md must have notes for this version
+        run: bash scripts/release-notes.sh "${GITHUB_REF_NAME}"
+
+  # Every demo on real Docker. Nothing is published if it fails.
+  e2e:
+    needs: check
+    uses: ./.github/workflows/e2e.yml
+    with:
+      demos: all
+    permissions:
+      contents: read
+      issues: write
+
+  release:
+    needs: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write       # create the release
+      id-token: write       # sign the attestation with this workflow's identity
+      attestations: write   # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tests/requirements.txt
+      - run: sudo apt-get install -y -q bats
+      - run: make lint test
+      # The exact files the e2e job built and ran every demo with, not a new build.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: The files are whole, executable and of this version
+        run: |
+          cd dist
+          sha256sum -c sinc.sha256
+          chmod 755 sinc install.sh
+          grep -q "^SINC_VERSION=\"${GITHUB_REF_NAME#v}\"$" sinc
+          ls -l
+      - name: Release notes for this version
+        run: bash scripts/release-notes.sh "${GITHUB_REF_NAME}" > "${RUNNER_TEMP}/notes.md"
+      # Build provenance: users check a download with
+      #   gh attestation verify <file> --repo <this repository>
+      # The checksum catches a damaged download. This catches a file not built here.
+      - name: Attest the release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/sinc
+            dist/install.sh
+      # A version with a hyphen (1.1.0-rc.1) is a pre-release. GitHub never makes a
+      # pre-release "latest", so the install line and `sinc update` keep the last
+      # full release.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "${GITHUB_REF_NAME}" in *-*) pre=1 ;; *) pre= ;; esac
+          gh release create "${GITHUB_REF_NAME}" dist/* --title "sinc ${GITHUB_REF_NAME}" \
+            --notes-file "${RUNNER_TEMP}/notes.md" ${pre:+--prerelease}

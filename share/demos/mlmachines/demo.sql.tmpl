@@ -1,0 +1,108 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: mlmachines
+-- Readings from machines flow in.
+-- Flink keeps features per machine current and logs them with every reading.
+-- A model learns which readings come before a failure.
+-- The model is trained on that history in the lake and then deployed from the workbench
+-- as one more Flink job.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_machine_reading (
+    `reading_id` BIGINT,
+    `machine_id` INT,
+    `temperature` DOUBLE,
+    `vibration` DOUBLE,
+    `load_pct` INT
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.reading_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.machine_id.expression' = '#{number.numberBetween ''1'',''120''}',
+    'fields.temperature.expression' = '#{number.randomDouble ''1'',''40'',''110''}',
+    'fields.vibration.expression' = '#{number.randomDouble ''2'',''0'',''10''}',
+    'fields.load_pct.expression' = '#{number.numberBetween ''10'',''100''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS machine_readings (
+    `reading_id` BIGINT,
+    `machine_id` INT,
+    `temperature` DOUBLE,
+    `vibration` DOUBLE,
+    `load_pct` INT,
+    `ptime` AS PROCTIME(),
+    PRIMARY KEY (`reading_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlmachines-main';
+INSERT INTO machine_readings SELECT * FROM `default_catalog`.`default_database`.source_machine_reading;
+
+-- Features per machine, always current.
+CREATE TABLE IF NOT EXISTS machine_features (
+    `machine_id` INT NOT NULL,
+    `readings_so_far` BIGINT,
+    `avg_temperature` DOUBLE,
+    `max_vibration` DOUBLE,
+    PRIMARY KEY (`machine_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlmachines-cards';
+INSERT INTO machine_features
+SELECT COALESCE(machine_id, 0), COUNT(*), AVG(temperature), MAX(vibration)
+FROM machine_readings
+GROUP BY COALESCE(machine_id, 0);
+
+-- Every reading with the features of its machine as they were when it arrived, plus the label.
+-- This is the training set.
+-- The label is invented here by a rule and some chance; in real life it comes later,
+-- from the maintenance log.
+CREATE TABLE IF NOT EXISTS reading_features (
+    `reading_id` BIGINT,
+    `machine_id` INT,
+    `temperature` DOUBLE,
+    `vibration` DOUBLE,
+    `load_pct` INT,
+    `machine_readings_so_far` BIGINT,
+    `machine_avg_temperature` DOUBLE,
+    `machine_max_vibration` DOUBLE,
+    `will_fail` INT,
+    PRIMARY KEY (`reading_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlmachines-summary';
+INSERT INTO reading_features
+SELECT p.reading_id,
+       p.machine_id,
+       p.temperature,
+       p.vibration,
+       p.load_pct,
+       COALESCE(c.readings_so_far, 0),
+       COALESCE(c.avg_temperature, 0),
+       COALESCE(c.max_vibration, 0),
+       CASE WHEN RAND() < 0.01
+                 + CASE WHEN p.temperature > 95 AND p.vibration > 6 THEN 0.6 ELSE 0 END
+                 + CASE WHEN p.vibration > 8.5 THEN 0.25 ELSE 0 END
+                 + CASE WHEN p.load_pct > 90 AND p.temperature > 85 THEN 0.15 ELSE 0 END
+            THEN 1 ELSE 0 END
+FROM machine_readings p
+LEFT JOIN machine_features FOR SYSTEM_TIME AS OF `p`.`ptime` AS `c`
+    ON p.machine_id = c.machine_id;
+
+RESET 'pipeline.name';

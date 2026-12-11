@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# A stand-in for "curl" for tests/test_cli.py: it plays a healthy Streamhouse.
+# Its state lives in files under $FAKE_STATE. Every call is logged in
+# $FAKE_LOG/calls.log. It never reaches the network: a URL it does not know
+# goes to $FAKE_LOG/unknown.log and fails.
+S="$FAKE_STATE"; L="${FAKE_LOG:-$FAKE_STATE}"; out=""; url=""; method="GET"
+while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -X) method="$2"; shift 2 ;; --max-time|-H) shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac; done
+echo "curl $method $url" >> "$L/calls.log"
+# Like curl, write the answer to the -o file (often /dev/null), not to the screen.
+if [ -n "$out" ]; then exec > "$out"; fi
+job() { printf '{"jid":"%s","name":"%s","start-time":%s,"end-time":-1,"duration":5,"state":"%s","tasks":{"running":1}},' "$1" "$2" "${4:-1}" "$3"; }
+running_now() { local n=0 f; for f in "$S"/job.*; do [ -f "$f" ] && n=$((n + 1)); done; [ -f "$S/extra" ] && n=$((n + $(grep -c '|RUNNING|' "$S/extra" || true))); echo "$n"; }
+case "$url" in
+  # A jar. With $FAKE_STATE/bad-jar, Maven Central serves one that was changed.
+  *repo.maven.apache.org*) if [ -f "$S/bad-jar" ]; then echo "changed jar"; else echo "stand-in jar"; fi ;;
+  http://localhost:*/jobs/*mode=cancel)
+    [ "$method" = "PATCH" ] || exit 22
+    jid="${url##*/jobs/}"; jid="${jid%%\?*}"; rm -f "$S/job.$jid"; echo "$jid" >> "$S/cancelled.log"
+    if [ -f "$S/extra" ]; then grep -v "^$jid|" "$S/extra" > "$S/extra.new" || true; mv "$S/extra.new" "$S/extra"; fi ;;
+  http://localhost:*/exceptions*)
+    printf '%s\n' '{"root-exception":"org.apache.flink.runtime.JobException: Recovery is suppressed by FixedDelayRestartBackoffTimeStrategy\n\tat org.apache.flink.Some.method(Some.java:1)\nCaused by: java.lang.RuntimeException: One or more fetchers have encountered exception\n\tat x.y(Z.java:2)\nCaused by: org.apache.fluss.exception.FetchException: Unexpected error code INVALID_COLUMN_PROJECTION while fetching at offset 520\n\tat a.b(C.java:3)\n","timestamp":1,"exceptionHistory":{"entries":[],"truncated":false}}' ;;
+  http://localhost:*/jobs/overview)
+    [ -f "$S/up" ] || exit 7
+    st=RUNNING; [ -f "$S/broken" ] && st=RESTARTING
+    printf '{"jobs":['
+    [ -f "$S/job.tiering" ] && job tiering "Fluss Lake Tiering Service" "$st" "$(cat "$S/job.tiering")"
+    for f in "$S"/job.sinc-*; do [ -f "$f" ] || continue; n="${f##*/job.}"; job "$n" "$n" "$st" "$(cat "$f")"; done
+    if [ -f "$S/extra" ]; then while IFS='|' read -r xj xn xs xt; do [ -n "$xj" ] && job "$xj" "$xn" "$xs" "$xt"; done < "$S/extra"; fi
+    job old1 "sinc-orders-main" "CANCELED"
+    printf ']}\n' ;;
+  http://localhost:*/overview) [ -f "$S/up" ] || exit 7
+    total="$(grep -o 'numberOfTaskSlots: [0-9]*' "$SINC_HOME/docker-compose.yml" 2>/dev/null | grep -o '[0-9]*$')"; total="${total:-10}"
+    free=$((total - $(running_now))); [ "$free" -lt 0 ] && free=0
+    [ -f "$S/broken" ] && echo '{"taskmanagers":0}' || echo "{\"taskmanagers\":1,\"slots-total\":$total,\"slots-available\":$free}" ;;
+  http://localhost:*) [ -f "$S/up" ] || exit 7 ;;
+  *) echo "curl $method $url" >> "$L/unknown.log"; exit 99 ;;
+esac

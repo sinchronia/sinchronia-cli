@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Demo idea
+description: A new demo for sinc, or a change to one that exists.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A demo is a small pipeline with its own data, a notebook and a table in the lake. `sinc demos` lists the ones that exist. Want to build it yourself? `sinc demo new <name>` makes a working copy to start from.
+  - type: input
+    id: name
+    attributes:
+      label: Name
+      description: A short name, for example `parcels` or `energy`.
+  - type: textarea
+    id: story
+    attributes:
+      label: The story
+      description: What does the demo show? Who would care, and why?
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: The data
+      description: What rows go in, and how are they made? Generated data is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What the user sees
+      description: The tables or queries at the end. What should be in the lake?
+  - type: textarea
+    id: parts
+    attributes:
+      label: Parts it uses
+      description: For example Flink SQL, a Fluss primary key table, lookup joins, Kafka, the agent endpoint.

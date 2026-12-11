@@ -1,0 +1,121 @@
+order_id,city,drink,size,quantity,price
+1001,Hamburg,cappuccino,small,2,3.60
+1002,Munich,espresso,large,1,3.40
+1003,Berlin,cold brew,small,2,4.20
+1004,Vienna,espresso,small,2,2.40
+1005,Zurich,espresso,small,1,2.40
+1006,Hamburg,filter,small,2,2.90
+1007,Zurich,flat white,large,3,4.80
+1008,Vienna,espresso,large,2,3.40
+1009,Zurich,espresso,small,1,2.40
+1010,Berlin,flat white,medium,2,4.30
+1011,Munich,cold brew,small,2,4.20
+1012,Hamburg,cold brew,large,1,5.20
+1013,Berlin,cold brew,large,3,5.20
+1014,Hamburg,cappuccino,small,2,3.60
+1015,Berlin,cold brew,small,2,4.20
+1016,Vienna,filter,large,2,3.90
+1017,Vienna,cappuccino,medium,2,4.10
+1018,Berlin,cappuccino,medium,1,4.10
+1019,Zurich,tea,small,1,2.70
+1020,Munich,cappuccino,large,2,4.60
+1021,Zurich,tea,medium,1,3.20
+1022,Vienna,espresso,small,2,2.40
+1023,Vienna,flat white,medium,1,4.30
+1024,Hamburg,filter,small,3,2.90
+1025,Munich,cold brew,large,1,5.20
+1026,Vienna,tea,medium,2,3.20
+1027,Hamburg,cold brew,medium,1,4.70
+1028,Hamburg,cappuccino,medium,3,4.10
+1029,Munich,espresso,large,3,3.40
+1030,Vienna,tea,large,3,3.70
+1031,Munich,cappuccino,large,2,4.60
+1032,Berlin,espresso,medium,1,2.90
+1033,Hamburg,cold brew,small,2,4.20
+1034,Berlin,flat white,medium,1,4.30
+1035,Hamburg,filter,medium,2,3.40
+1036,Zurich,flat white,medium,2,4.30
+1037,Zurich,cappuccino,small,2,3.60
+1038,Munich,cappuccino,large,2,4.60
+1039,Berlin,tea,medium,1,3.20
+1040,Berlin,espresso,small,1,2.40
+1041,Vienna,tea,small,1,2.70
+1042,Munich,cold brew,small,1,4.20
+1043,Zurich,espresso,small,2,2.40
+1044,Munich,cappuccino,large,2,4.60
+1045,Zurich,flat white,large,2,4.80
+1046,Hamburg,tea,large,3,3.70
+1047,Vienna,filter,large,2,3.90
+1048,Hamburg,filter,medium,2,3.40
+1049,Hamburg,filter,large,2,3.90
+1050,Vienna,flat white,small,1,3.80
+1051,Zurich,flat white,small,1,3.80
+1052,Zurich,espresso,small,1,2.40
+1053,Munich,flat white,large,1,4.80
+1054,Berlin,cold brew,small,1,4.20
+1055,Munich,cold brew,medium,1,4.70
+1056,Vienna,cappuccino,large,1,4.60
+1057,Vienna,espresso,small,2,2.40
+1058,Hamburg,filter,medium,1,3.40
+1059,Munich,flat white,small,3,3.80
+1060,Berlin,tea,medium,2,3.20
+1061,Zurich,cold brew,small,1,4.20
+1062,Zurich,cappuccino,small,3,3.60
+1063,Hamburg,espresso,large,1,3.40
+1064,Munich,tea,medium,2,3.20
+1065,Zurich,flat white,medium,1,4.30
+1066,Berlin,cold brew,large,1,5.20
+1067,Vienna,cold brew,small,1,4.20
+1068,Zurich,tea,small,1,2.70
+1069,Hamburg,filter,medium,3,3.40
+1070,Munich,espresso,medium,2,2.90
+1071,Munich,flat white,large,2,4.80
+1072,Munich,filter,large,1,3.90
+1073,Berlin,espresso,small,1,2.40
+1074,Berlin,filter,small,1,2.90
+1075,Hamburg,filter,large,2,3.90
+1076,Hamburg,filter,large,1,3.90
+1077,Berlin,tea,small,2,2.70
+1078,Munich,filter,small,2,2.90
+1079,Vienna,espresso,large,2,3.40
+1080,Berlin,filter,large,1,3.90
+1081,Berlin,flat white,small,1,3.80
+1082,Berlin,cold brew,medium,3,4.70
+1083,Munich,cold brew,large,2,5.20
+1084,Berlin,flat white,large,2,4.80
+1085,Hamburg,espresso,small,3,2.40
+1086,Vienna,cold brew,large,1,5.20
+1087,Munich,flat white,small,1,3.80
+1088,Berlin,flat white,medium,2,4.30
+1089,Zurich,cold brew,medium,1,4.70
+1090,Munich,filter,small,1,2.90
+1091,Zurich,filter,large,2,3.90
+1092,Zurich,filter,large,1,3.90
+1093,Hamburg,flat white,large,2,4.80
+1094,Hamburg,filter,small,2,2.90
+1095,Vienna,flat white,small,1,3.80
+1096,Zurich,cold brew,large,1,5.20
+1097,Zurich,espresso,medium,3,2.90
+1098,Hamburg,cold brew,large,2,5.20
+1099,Berlin,cold brew,small,1,4.20
+1100,Zurich,cappuccino,small,1,3.60
+1101,Hamburg,filter,large,1,3.90
+1102,Zurich,filter,medium,2,3.40
+1103,Munich,cold brew,large,1,5.20
+1104,Vienna,filter,large,2,3.90
+1105,Zurich,cold brew,small,3,4.20
+1106,Vienna,cappuccino,large,1,4.60
+1107,Vienna,flat white,medium,1,4.30
+1108,Berlin,filter,medium,1,3.40
+1109,Munich,filter,small,1,2.90
+1110,Munich,espresso,small,3,2.40
+1111,Vienna,flat white,medium,1,4.30
+1112,Vienna,flat white,large,1,4.80
+1113,Berlin,filter,small,3,2.90
+1114,Zurich,flat white,large,2,4.80
+1115,Berlin,filter,medium,2,3.40
+1116,Munich,cappuccino,medium,1,4.10
+1117,Vienna,espresso,medium,2,2.90
+1118,Vienna,filter,large,1,3.90
+1119,Munich,cappuccino,large,2,4.60
+1120,Berlin,cold brew,small,1,4.20

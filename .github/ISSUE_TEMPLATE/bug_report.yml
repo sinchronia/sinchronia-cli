@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Bug report
+description: Something in sinc does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us. The more you show us, the faster we can fix it.
+
+        Found a security problem? Do not open an issue. Write to the address in SECURITY.md instead.
+  - type: textarea
+    id: version
+    attributes:
+      label: sinc version
+      description: Paste the output of `sinc version`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: sinc doctor
+      description: Paste the output of `sinc doctor`. If sinc does not start, write that instead.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: For example macOS 15 on Apple silicon, Ubuntu 24.04, or Windows 11 with WSL.
+    validations:
+      required: true
+  - type: input
+    id: docker
+    attributes:
+      label: Docker version
+      description: The output of `docker version --format '{{.Server.Version}}'`, and the product (Docker Desktop, OrbStack, Colima, ...).
+    validations:
+      required: true
+  - type: input
+    id: demo
+    attributes:
+      label: Demo
+      description: Which demo was running, if any. `sinc demos` lists them.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: The commands you ran or what you clicked, in order.
+      placeholder: |
+        1. sinc up --demo
+        2. Opened the orders notebook
+        3. Ran the first cell
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: If the workbench showed an error, use "Copy the full message" and paste it here.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Logs from the part that failed. `sinc logs <service>` follows one service, for example `sinc logs jobmanager` or `sinc logs tablet-server`. Stop it with Ctrl-C and paste the last lines.
+      render: text

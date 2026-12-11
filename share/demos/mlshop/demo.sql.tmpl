@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: mlshop
+-- Visits to a web shop flow in.
+-- Flink keeps features per visitor current and logs them with every visit.
+-- A model learns which visits end in a purchase.
+-- The model is trained on that history in the lake and then deployed from the workbench
+-- as one more Flink job.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_shop_visit (
+    `visit_id` BIGINT,
+    `visitor_id` INT,
+    `pages_viewed` INT,
+    `seconds_on_site` INT,
+    `device` STRING,
+    `came_from` STRING
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.visit_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.visitor_id.expression' = '#{number.numberBetween ''1'',''500''}',
+    'fields.pages_viewed.expression' = '#{number.numberBetween ''1'',''30''}',
+    'fields.seconds_on_site.expression' = '#{number.numberBetween ''5'',''900''}',
+    'fields.device.expression' = '#{regexify ''(phone|phone|desktop|tablet){1}''}',
+    'fields.came_from.expression' = '#{regexify ''(ad|search|direct|email){1}''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS shop_visits (
+    `visit_id` BIGINT,
+    `visitor_id` INT,
+    `pages_viewed` INT,
+    `seconds_on_site` INT,
+    `device` STRING,
+    `came_from` STRING,
+    `ptime` AS PROCTIME(),
+    PRIMARY KEY (`visit_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlshop-main';
+INSERT INTO shop_visits SELECT * FROM `default_catalog`.`default_database`.source_shop_visit;
+
+-- Features per visitor, always current.
+CREATE TABLE IF NOT EXISTS visitor_features (
+    `visitor_id` INT NOT NULL,
+    `visits_so_far` BIGINT,
+    `avg_pages` DOUBLE,
+    PRIMARY KEY (`visitor_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlshop-cards';
+INSERT INTO visitor_features
+SELECT COALESCE(visitor_id, 0), COUNT(*), AVG(CAST(pages_viewed AS DOUBLE))
+FROM shop_visits
+GROUP BY COALESCE(visitor_id, 0);
+
+-- Every visit with the features of its visitor as they were when it arrived, plus the label.
+-- This is the training set.
+-- The label is invented here by a rule and some chance; in real life it comes from
+-- the checkout.
+CREATE TABLE IF NOT EXISTS visit_features (
+    `visit_id` BIGINT,
+    `visitor_id` INT,
+    `pages_viewed` INT,
+    `seconds_on_site` INT,
+    `is_desktop` INT,
+    `from_email` INT,
+    `from_ad` INT,
+    `visitor_visits_so_far` BIGINT,
+    `visitor_avg_pages` DOUBLE,
+    `bought` INT,
+    PRIMARY KEY (`visit_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-mlshop-summary';
+INSERT INTO visit_features
+SELECT p.visit_id,
+       p.visitor_id,
+       p.pages_viewed,
+       p.seconds_on_site,
+       CASE WHEN p.device = 'desktop' THEN 1 ELSE 0 END,
+       CASE WHEN p.came_from = 'email' THEN 1 ELSE 0 END,
+       CASE WHEN p.came_from = 'ad' THEN 1 ELSE 0 END,
+       COALESCE(c.visits_so_far, 0),
+       COALESCE(c.avg_pages, 0),
+       CASE WHEN RAND() < 0.01
+                 + CASE WHEN p.pages_viewed > 15 AND p.seconds_on_site > 300 THEN 0.3 ELSE 0 END
+                 + CASE WHEN p.came_from = 'email' THEN 0.1 ELSE 0 END
+                 + CASE WHEN p.device = 'desktop' AND p.pages_viewed > 10 THEN 0.08 ELSE 0 END
+            THEN 1 ELSE 0 END
+FROM shop_visits p
+LEFT JOIN visitor_features FOR SYSTEM_TIME AS OF `p`.`ptime` AS `c`
+    ON p.visitor_id = c.visitor_id;
+
+RESET 'pipeline.name';

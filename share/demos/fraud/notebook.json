@@ -1,0 +1,168 @@
+{
+  "id": "fraud",
+  "title": "Fraud detection",
+  "blurb": "Card payments, plus live activity per card to spot the odd ones",
+  "demo": "fraud",
+  "prefix": "sinc-fraud-",
+  "marker": "sinc-fraud-main",
+  "tables": [
+    "card_payments",
+    "card_activity"
+  ],
+  "lake": [
+    "card_payments",
+    "card_activity"
+  ],
+  "main": "card_payments",
+  "jobs": {
+    "sinc-fraud-main": {
+      "verb": "load",
+      "reads": [
+        "source_payment"
+      ],
+      "lookups": [],
+      "writes": [
+        "card_payments"
+      ],
+      "gen": [
+        "source_payment"
+      ]
+    },
+    "sinc-fraud-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "card_payments"
+      ],
+      "lookups": [],
+      "writes": [
+        "card_activity"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "Cards are used for payments around the world. Every payment lands in a table, and Flink keeps activity per card current, so unusual cards stand out. Work through the cells from top to bottom: each one runs a real query."
+    },
+    {
+      "type": "note",
+      "stage": "capture",
+      "title": "Where changes come in",
+      "text": "Card payments enter the Streamhouse here. In this sandbox a generator invents them. In a real system they come from the payment processor as they are authorised."
+    },
+    {
+      "type": "note",
+      "title": "Watch rows arrive",
+      "text": "This is an ordinary table, and you are about to read it live. Rows show up as Flink writes them. No topic to subscribe to, no consumer to write. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT payment_id, card_id, merchant, country, amount\nFROM card_payments",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "stage": "transport",
+      "title": "One table, live and in the lake",
+      "text": "Fluss carries every change the moment it happens and keeps it as a table. Fresh rows sit in the live part. Older rows move into open lake files on object storage. Both read as one table."
+    },
+    {
+      "type": "note",
+      "title": "Ask only the lake",
+      "text": "Same table, with $lake added. Now you only get rows that were already tiered into Apache Paimon files on object storage. Any engine that reads Paimon can read these files without Fluss."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS payments_in_lake\nFROM card_payments$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Ask the whole table",
+      "text": "Drop $lake and count again. The number is higher, because Fluss adds the rows that are still only in the live part. Lake files plus live rows, read as one table: that is the Streamhouse."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS payments_total\nFROM card_payments",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "transform",
+      "title": "Answers that keep themselves current",
+      "text": "Flink works on every row as it arrives: joining, enriching, summing up. The results are tables too, and they are never stale."
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "One row per card, kept current by Flink: how many payments, in how many countries, and the largest one. Cards at the top are the ones a fraud team would look at first. Run it twice and watch the ranking shift."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT card_id, payments, countries, largest_payment\nFROM card_activity\nORDER BY countries DESC, largest_payment DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "govern",
+      "title": "Know what you have",
+      "text": "One catalog lists every table with its columns and its key. The Pipeline page shows where each table comes from, and the lake keeps a record of every commit."
+    },
+    {
+      "type": "note",
+      "title": "What is in this table",
+      "text": "The catalog knows the columns, their types and the key. Anything that reads the table, a person or an agent, starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE card_activity",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "See the lake commit",
+      "text": "Every commit to the lake is a snapshot. A new one lands about every 30 seconds, which is how fresh the lake part is. The live part covers the gap."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM card_payments$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "serve",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications ask for one row by its key. Analysts read the lake files with any engine that understands them. AI agents connect through the Agents page and ask in their own words."
+    },
+    {
+      "type": "note",
+      "title": "Find one row by its key",
+      "text": "When a payment comes in, the authorisation service asks for exactly one card. A table with a primary key answers that directly, with the state as of this moment."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM card_activity\nWHERE card_id = 42",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "That is the tour. Open Pipeline to see how the tables hang together, or switch to SQL and write your own queries. Snapshot reads what is there now. Live keeps reading."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "summary": "card_activity",
+  "experiments": {
+    "xray": {
+      "tables": [
+        "card_payments"
+      ]
+    }
+  }
+}

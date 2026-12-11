@@ -1,0 +1,332 @@
+{
+  "id": "mlmachines",
+  "group": "ml",
+  "title": "Model: machine failures",
+  "blurb": "Sensor readings become features, a model learns which readings come before a failure and warns live",
+  "demo": "mlmachines",
+  "prefix": "sinc-mlmachines-",
+  "marker": "sinc-mlmachines-main",
+  "tables": [
+    "reading_scores",
+    "machine_readings",
+    "machine_features",
+    "reading_features"
+  ],
+  "lake": [
+    "machine_readings",
+    "machine_features",
+    "reading_features",
+    "reading_scores"
+  ],
+  "main": "reading_features",
+  "summary": "reading_features",
+  "jobs": {
+    "sinc-mlmachines-main": {
+      "verb": "load",
+      "reads": [
+        "source_machine_reading"
+      ],
+      "lookups": [],
+      "writes": [
+        "machine_readings"
+      ],
+      "gen": [
+        "source_machine_reading"
+      ]
+    },
+    "sinc-mlmachines-cards": {
+      "verb": "aggregate",
+      "reads": [
+        "machine_readings"
+      ],
+      "lookups": [],
+      "writes": [
+        "machine_features"
+      ],
+      "gen": []
+    },
+    "sinc-mlmachines-summary": {
+      "verb": "features",
+      "reads": [
+        "machine_readings"
+      ],
+      "lookups": [
+        "machine_features"
+      ],
+      "writes": [
+        "reading_features"
+      ],
+      "gen": []
+    },
+    "sinc-mlmachines-model": {
+      "verb": "score",
+      "reads": [
+        "reading_features"
+      ],
+      "lookups": [],
+      "writes": [
+        "reading_scores"
+      ],
+      "gen": [],
+      "deployed": "workbench"
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "A maintenance team wants to know which machine is about to fail before it does. This notebook goes the whole way: readings come in, Flink turns them into features, a model learns from the history in the lake, and then gives every new reading a warning the moment it arrives. Work through the cells from top to bottom."
+    },
+    {
+      "type": "note",
+      "title": "Where changes come in",
+      "text": "Readings from 120 machines enter the Streamhouse here, 20 every second: temperature, vibration and load. In a real system they come from the machines through a gateway or a message broker.",
+      "stage": "capture"
+    },
+    {
+      "type": "note",
+      "title": "Watch readings arrive",
+      "text": "An ordinary table, read live. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT reading_id, machine_id, temperature, vibration, load_pct\nFROM machine_readings",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "One table, live and in the lake",
+      "text": "Fluss keeps every reading as a table. Fresh rows sit in the live part, older rows move into open lake files. The lake part is what a model can learn from: it is history, and it does not move while you train.",
+      "stage": "transport"
+    },
+    {
+      "type": "note",
+      "title": "How much history is in the lake",
+      "text": "Only the rows that were already tiered into Apache Paimon files. This is the training set, and it grows every 30 seconds."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS readings_in_lake\nFROM reading_features$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "And how much there is in total",
+      "text": "Lake plus live. The difference is what arrived since the last commit."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS readings_total\nFROM reading_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Features that keep themselves current",
+      "text": "Flink turns raw readings into features. One job keeps a row per machine up to date. A second job writes, for every reading, what its machine looked like at that moment. Nothing is recomputed at night, and a model never sees features from the future.",
+      "stage": "transform"
+    },
+    {
+      "type": "note",
+      "title": "Features per machine",
+      "text": "How many readings each machine has sent, its usual temperature and its strongest vibration. Run it twice: the numbers move."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT machine_id, readings_so_far, avg_temperature, max_vibration\nFROM machine_features\nORDER BY max_vibration DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Every reading with its features",
+      "text": "This is the table a data scientist asks for: one row per reading, the features as they were when it arrived, and the label. Here the label says whether the machine failed soon after, and it is invented by a rule and some chance. In real life it comes later, from the maintenance log."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT temperature, vibration, load_pct, machine_avg_temperature, will_fail\nFROM reading_features\nLIMIT 20",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Know what you have",
+      "text": "A model is only as trustworthy as its training data. The catalog says what each feature is, and the Pipeline page shows where it comes from.",
+      "stage": "govern"
+    },
+    {
+      "type": "note",
+      "title": "The feature table, described",
+      "text": "Columns, types and the key. An agent or a colleague starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE reading_features",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "How many readings came before a failure",
+      "text": "A quick look at the label before training. If it were the same for every row, no model could learn anything."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT will_fail, COUNT(*) AS readings, AVG(temperature) AS average_temperature, AVG(vibration) AS average_vibration\nFROM reading_features$lake\nGROUP BY will_fail",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Rules the training data must keep",
+      "text": "A model trained on broken data is a broken model. These rules are checked again and again while this notebook is open, and a broken one turns red."
+    },
+    {
+      "type": "expect",
+      "table": "reading_features",
+      "every": 20,
+      "rules": [
+        "reading_id is unique",
+        "temperature between 40 and 110",
+        "vibration between 0 and 10",
+        "will_fail in 0, 1",
+        "rows keep arriving",
+        "lake is fresh within 90 seconds"
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Hand the current state to a model",
+      "text": "Serving is not only dashboards. Here the consumer is a model: it learns from the lake, then reads every new reading from the live part and writes a warning back as one more table.",
+      "stage": "serve"
+    },
+    {
+      "type": "note",
+      "title": "Train on the lake",
+      "text": "This reads the history from the lake and fits a small model (logistic regression) right here in your browser. It holds one fifth of the rows back to check itself. Train again later and it has more history to learn from."
+    },
+    {
+      "type": "train",
+      "kind": "classify",
+      "table": "reading_features",
+      "label": "will_fail",
+      "features": [
+        {
+          "col": "temperature",
+          "label": "Temperature"
+        },
+        {
+          "col": "vibration",
+          "label": "Vibration"
+        },
+        {
+          "col": "load_pct",
+          "label": "Load"
+        },
+        {
+          "col": "machine_readings_so_far",
+          "label": "Readings from this machine so far"
+        },
+        {
+          "col": "machine_avg_temperature",
+          "label": "Usual temperature of this machine"
+        },
+        {
+          "col": "machine_max_vibration",
+          "label": "Strongest vibration of this machine so far"
+        }
+      ],
+      "limit": 5000,
+      "labels": {
+        "noun": "readings",
+        "share": "of them came before a failure",
+        "precision": "of its warnings are right",
+        "recall": "of all failures it sees coming",
+        "positive": "came before a failure",
+        "flagged": "warned about",
+        "up": "raises the risk",
+        "down": "lowers the risk"
+      }
+    },
+    {
+      "type": "note",
+      "title": "Deploy it as a pipeline",
+      "text": "The model is small enough to write as one SQL expression. Deploying it starts a Flink job that gives every reading a warning as it arrives and writes the result into a new table. Train again and deploy again, and the job is replaced."
+    },
+    {
+      "type": "deploy",
+      "kind": "classify",
+      "output": "score",
+      "source": "reading_features",
+      "target": "reading_scores",
+      "job": "sinc-mlmachines-model",
+      "key": "reading_id",
+      "columns": [
+        [
+          "reading_id",
+          "BIGINT"
+        ],
+        [
+          "machine_id",
+          "INT"
+        ],
+        [
+          "temperature",
+          "DOUBLE"
+        ],
+        [
+          "vibration",
+          "DOUBLE"
+        ],
+        [
+          "will_fail",
+          "INT"
+        ]
+      ]
+    },
+    {
+      "type": "note",
+      "title": "Watch the model work",
+      "text": "Every new reading gets a warning the moment it arrives. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT reading_id, machine_id, temperature, vibration, score, flagged\nFROM reading_scores",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "Is it any good, on live data",
+      "text": "Of the readings the model warned about, how many really came before a failure? And how many did it miss? This is the model being judged on readings it has never seen."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT flagged, COUNT(*) AS readings, SUM(will_fail) AS came_before_a_failure\nFROM reading_scores\nGROUP BY flagged",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "The machines most at risk right now",
+      "text": "The machines to look at first. An application can look one machine up, and an AI agent can ask through the Agents page."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT machine_id, temperature, vibration, score\nFROM reading_scores\nORDER BY score DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "Open Pipeline to see the model as one more job at the end of the flow. Then train again with more history, or write your own features."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "experiments": {
+    "xray": {
+      "tables": [
+        "reading_features",
+        "machine_readings",
+        "reading_scores"
+      ]
+    }
+  }
+}

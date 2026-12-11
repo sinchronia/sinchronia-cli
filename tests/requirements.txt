@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Python packages the tests need, besides the standard library.
+# Install them with: python3 -m pip install -r tests/requirements.txt
+PyYAML==6.0.3

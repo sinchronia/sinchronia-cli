@@ -1,0 +1,65 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: fraud
+-- Generated data flows through Flink into Fluss tables that tier into the lake.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+CREATE TEMPORARY TABLE IF NOT EXISTS source_payment (
+    `payment_id` BIGINT,
+    `card_id` INT,
+    `merchant` STRING,
+    `country` STRING,
+    `amount` DOUBLE
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '20',
+    'fields.payment_id.expression' = '#{number.numberBetween ''0'',''1000000000''}',
+    'fields.card_id.expression' = '#{number.numberBetween ''1'',''300''}',
+    'fields.merchant.expression' = '#{regexify ''(grocer|fuel|electronics|travel|restaurant|online_shop){1}''}',
+    'fields.country.expression' = '#{regexify ''(DE|DE|DE|FR|NL|US|BR|SG){1}''}',
+    'fields.amount.expression' = '#{number.randomDouble ''2'',''1'',''3000''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS card_payments (
+    `payment_id` BIGINT,
+    `card_id` INT,
+    `merchant` STRING,
+    `country` STRING,
+    `amount` DOUBLE,
+    PRIMARY KEY (`payment_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-fraud-main';
+INSERT INTO card_payments SELECT * FROM `default_catalog`.`default_database`.source_payment;
+
+-- Last on purpose: if this part fails, the rest of the demo still runs.
+CREATE TABLE IF NOT EXISTS card_activity (
+    `card_id` INT NOT NULL,
+    `payments` BIGINT,
+    `countries` BIGINT,
+    `total_amount` DOUBLE,
+    `largest_payment` DOUBLE,
+    PRIMARY KEY (`card_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-fraud-summary';
+INSERT INTO card_activity
+SELECT COALESCE(card_id, 0), COUNT(*), COUNT(DISTINCT country), SUM(amount), MAX(amount)
+FROM card_payments
+GROUP BY COALESCE(card_id, 0);
+
+RESET 'pipeline.name';

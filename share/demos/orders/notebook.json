@@ -1,0 +1,287 @@
+{
+  "id": "orders",
+  "title": "Orders",
+  "blurb": "Orders joined with customers and nations, plus revenue by nation",
+  "demo": "orders",
+  "prefix": "sinc-orders-",
+  "marker": "sinc-orders-main",
+  "tables": [
+    "fluss_nation",
+    "fluss_customer",
+    "fluss_order",
+    "datalake_enriched_orders",
+    "revenue_by_nation"
+  ],
+  "lake": [
+    "datalake_enriched_orders",
+    "revenue_by_nation"
+  ],
+  "main": "datalake_enriched_orders",
+  "jobs": {
+    "sinc-orders-load": {
+      "verb": "load",
+      "reads": [
+        "source_nation",
+        "source_customer",
+        "source_order"
+      ],
+      "lookups": [],
+      "writes": [
+        "fluss_nation",
+        "fluss_customer",
+        "fluss_order"
+      ],
+      "gen": [
+        "source_nation",
+        "source_customer",
+        "source_order"
+      ]
+    },
+    "sinc-orders-main": {
+      "verb": "join",
+      "reads": [
+        "fluss_order"
+      ],
+      "lookups": [
+        "fluss_customer",
+        "fluss_nation"
+      ],
+      "writes": [
+        "datalake_enriched_orders"
+      ],
+      "gen": []
+    },
+    "sinc-orders-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "datalake_enriched_orders"
+      ],
+      "lookups": [],
+      "writes": [
+        "revenue_by_nation"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "A shop takes orders. Flink joins every order with its customer and nation the moment it arrives, and keeps revenue per nation current. Work through the cells from top to bottom: each one runs a real query."
+    },
+    {
+      "type": "note",
+      "stage": "capture",
+      "title": "Where changes come in",
+      "text": "Orders, customers and nations enter the Streamhouse here. In this sandbox a generator invents them. In a real system this is change data capture from the order database, or events sent by the shop."
+    },
+    {
+      "type": "note",
+      "title": "Watch orders arrive",
+      "text": "These are the raw orders, exactly as they come in. You are reading the table live: rows show up as they are captured. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT order_key, cust_key, total_price, order_priority\nFROM fluss_order",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "stage": "transport",
+      "title": "One table, live and in the lake",
+      "text": "Fluss carries every change the moment it happens and keeps it as a table. Fresh rows sit in the live part. Older rows move into open lake files on object storage. Both read as one table."
+    },
+    {
+      "type": "note",
+      "title": "Ask only the lake",
+      "text": "Same table, with $lake added. Now you only get rows that were already tiered into Apache Paimon files on object storage. Any engine that reads Paimon can read these files without Fluss."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS orders_in_lake\nFROM datalake_enriched_orders$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Ask the whole table",
+      "text": "Drop $lake and count again. The number is higher, because Fluss adds the rows that are still only in the live part. Lake files plus live rows, read as one table: that is the Streamhouse."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS orders_total\nFROM datalake_enriched_orders",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "transform",
+      "title": "Answers that keep themselves current",
+      "text": "Flink works on every row as it arrives: joining, enriching, summing up. The results are tables too, and they are never stale."
+    },
+    {
+      "type": "note",
+      "title": "Every order, already joined",
+      "text": "Flink has added the customer and the nation to each order on its way through. This table did not exist in the source. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT order_key, cust_name, nation_name, total_price\nFROM datalake_enriched_orders",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "Flink keeps this revenue table up to date as orders arrive. Run it twice a few seconds apart. The numbers move, and nobody scheduled a refresh."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT nation_name, orders, revenue\nFROM revenue_by_nation\nORDER BY revenue DESC\nLIMIT 10",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "govern",
+      "title": "Know what you have",
+      "text": "One catalog lists every table with its columns and its key. The Pipeline page shows where each table comes from, and the lake keeps a record of every commit."
+    },
+    {
+      "type": "note",
+      "title": "What is in this table",
+      "text": "The catalog knows the columns, their types and the key. Anything that reads the table, a person or an agent, starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE revenue_by_nation",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "See the lake commit",
+      "text": "Every commit to the lake is a snapshot. A new one lands about every 30 seconds, which is how fresh the lake part is. The live part covers the gap."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM datalake_enriched_orders$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Rules this table must keep",
+      "text": "An expectation is a rule a table must keep. These are checked again and again while this notebook is open, and a broken one turns red. Try it: stop the demo with the button at the top, wait a minute, and watch two of them go red."
+    },
+    {
+      "type": "expect",
+      "table": "datalake_enriched_orders",
+      "every": 20,
+      "rules": [
+        "order_key is unique",
+        "total_price is not null",
+        "cust_name is not null",
+        "rows keep arriving",
+        "lake is fresh within 90 seconds"
+      ]
+    },
+    {
+      "type": "note",
+      "stage": "serve",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications ask for one row by its key. Analysts read the lake files with any engine that understands them. AI agents connect through the Agents page and ask in their own words."
+    },
+    {
+      "type": "note",
+      "title": "Find one row by its key",
+      "text": "Tables with a primary key answer point lookups directly, the way a database would. Handy for enrichment and for serving an application."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM fluss_nation\nWHERE nation_key = 1",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "That is the tour. Open Pipeline to see how the tables hang together, or switch to SQL and write your own queries. Snapshot reads what is there now. Live keeps reading."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "summary": "revenue_by_nation",
+  "experiments": {
+    "follow": {
+      "title": "Place an order and follow it",
+      "button": "Place the order",
+      "thing": "order",
+      "fields": [
+        {
+          "name": "cust_key",
+          "label": "Customer number",
+          "type": "number",
+          "min": 1,
+          "max": 19,
+          "step": 1,
+          "value": 7
+        },
+        {
+          "name": "total_price",
+          "label": "Amount",
+          "type": "number",
+          "min": 1,
+          "max": 100000,
+          "step": 0.01,
+          "value": 129.5
+        },
+        {
+          "name": "order_priority",
+          "label": "Priority",
+          "type": "select",
+          "options": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "value": "high"
+        }
+      ],
+      "insert": "INSERT INTO fluss_order (order_key, cust_key, total_price, order_date, order_priority, clerk)\nVALUES ({id}, {cust_key}, CAST({total_price} AS DECIMAL(15, 2)), CURRENT_DATE, '{order_priority}', 'you')",
+      "stops": [
+        {
+          "label": "Written to Fluss",
+          "sub": "the table fluss_order",
+          "sql": "SELECT order_key FROM fluss_order WHERE order_key = {id}",
+          "say": "Your order is a row in a table now."
+        },
+        {
+          "label": "Joined by Flink",
+          "sub": "the table datalake_enriched_orders",
+          "sql": "SELECT cust_name, nation_name FROM datalake_enriched_orders WHERE order_key = {id}",
+          "say": "Flink added the customer and the nation: {cust_name}, {nation_name}."
+        },
+        {
+          "label": "In the lake",
+          "sub": "Paimon files on object storage",
+          "sql": "SELECT order_key FROM datalake_enriched_orders$lake WHERE order_key = {id}",
+          "slow": true,
+          "say": "Your order is in an open file that any engine can read."
+        }
+      ]
+    },
+    "race": {
+      "question": "Which nation brings in the most revenue?",
+      "key": "nation_name",
+      "keylabel": "Nation",
+      "value": "revenue",
+      "valuelabel": "Revenue",
+      "count": "orders",
+      "countlabel": "orders",
+      "live": "SELECT nation_name, orders, revenue\nFROM revenue_by_nation",
+      "batch": "SELECT COALESCE(nation_name, 'unknown') AS nation_name, COUNT(*) AS orders, SUM(total_price) AS revenue\nFROM datalake_enriched_orders$lake\nGROUP BY COALESCE(nation_name, 'unknown')"
+    },
+    "xray": {
+      "tables": [
+        "datalake_enriched_orders"
+      ]
+    }
+  }
+}

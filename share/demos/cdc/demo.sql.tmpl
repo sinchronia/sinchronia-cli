@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- sinc demo: cdc
+-- Generated data flows through Flink into Fluss tables that tier into the lake.
+
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+-- There is no real database in the sandbox. This source imitates the change
+-- stream a shop database would send: the same 50 products, updated over and over.
+CREATE TEMPORARY TABLE IF NOT EXISTS source_product_change (
+    `product_id` INT,
+    `price` DOUBLE,
+    `stock` INT
+) WITH (
+    'connector' = 'faker',
+    'rows-per-second' = '10',
+    'fields.product_id.expression' = '#{number.numberBetween ''1'',''51''}',
+    'fields.price.expression' = '#{number.randomDouble ''2'',''5'',''400''}',
+    'fields.stock.expression' = '#{number.numberBetween ''0'',''250''}'
+);
+
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-server:9123',
+    'paimon.s3.access-key' = '@@S3_KEY@@',
+    'paimon.s3.secret-key' = '@@S3_SECRET@@'
+);
+USE CATALOG fluss_catalog;
+
+CREATE TABLE IF NOT EXISTS shop_products (
+    `product_id` INT NOT NULL,
+    `name` STRING,
+    `category` STRING,
+    `price` DOUBLE,
+    `stock` INT,
+    PRIMARY KEY (`product_id`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-cdc-main';
+INSERT INTO shop_products
+SELECT COALESCE(product_id, 0),
+       CONCAT('Product ', CAST(product_id AS STRING)),
+       CASE MOD(product_id, 4) WHEN 0 THEN 'audio' WHEN 1 THEN 'kitchen' WHEN 2 THEN 'outdoor' ELSE 'office' END,
+       price,
+       stock
+FROM `default_catalog`.`default_database`.source_product_change;
+
+-- Last on purpose: if this part fails, the rest of the demo still runs.
+CREATE TABLE IF NOT EXISTS stock_by_category (
+    `category` STRING NOT NULL,
+    `products` BIGINT,
+    `units_in_stock` BIGINT,
+    `average_price` DOUBLE,
+    PRIMARY KEY (`category`) NOT ENFORCED
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+SET 'pipeline.name' = 'sinc-cdc-summary';
+INSERT INTO stock_by_category
+SELECT COALESCE(category, 'unknown'), COUNT(*), SUM(CAST(stock AS BIGINT)), AVG(price)
+FROM shop_products
+GROUP BY COALESCE(category, 'unknown');
+
+RESET 'pipeline.name';

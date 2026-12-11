@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# A stand-in for "docker" for tests/test_cli.py: it plays a healthy Streamhouse.
+# Its state lives in files under $FAKE_STATE. Every call is logged in
+# $FAKE_LOG/calls.log; a call it does not know goes to $FAKE_LOG/unknown.log
+# and fails, so a change in how sinc calls Docker can't pass unnoticed.
+S="$FAKE_STATE"; L="${FAKE_LOG:-$FAKE_STATE}"
+echo "docker $*" >> "$L/calls.log"
+stamp() { local n; n=$(( $(cat "$S/clock" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/clock"; for f in "$@"; do echo "$n" > "$f"; done; }
+case "$*" in
+  "info --format"*) echo "${FAKE_DOCKER_MEMORY:-8349155328}" ;;
+  "info") ;;
+  "compose version") echo "Docker Compose version v2 (stand-in)" ;;
+  "image inspect "*) [ -f "$S/have-images" ] || exit 1 ;;
+  *" pull") echo "(docker shows its download progress here)"; [ -f "$S/offline" ] && exit 1; touch "$S/have-images" ;;
+  *" ps --status running --services"*) [ -f "$S/up" ] && printf 'rustfs\ncoordinator-server\ntablet-server\nzookeeper\njobmanager\ntaskmanager\nsql-gateway\nagent\nui\n' ;;
+  *" ps "*) [ -f "$S/up" ] && printf '1\n2\n3\n4\n5\n6\n7\n8\n9\n' ;;
+  *" up -d taskmanager"*) rm -f "$S/broken" ;;
+  *" up -d"*) echo "(docker shows its container progress here)"; echo "$*" >> "$S/up.calls"; touch "$S/up" ;;
+  *" kill taskmanager"*) touch "$S/broken" ;;
+  *" down "*) find "$S" -type f ! -name have-images -delete ;;
+  *" stop") rm -f "$S"/up "$S"/job.* ;;
+  *" start") touch "$S/up" ;;
+  *" logs --no-color --tail "*) ;;
+  *"flink run"*) stamp "$S/job.tiering" ;;
+  *"sql-client.sh"*)
+    for a in "$@"; do last="$a"; done
+    echo "$*" >> "$S/sql.log"
+    case "$last" in
+      */demos/*.peek.sql) echo "(peek output)" ;;
+      */demos/*.sql)
+        n="$(basename "$last" .sql)"; stamp "$S/job.sinc-$n-main" "$S/job.sinc-$n-summary"
+        [ "$n" = "orders" ] && stamp "$S/job.sinc-orders-load" ;;
+      */pipelines/*.sql) touch "$S/pipeline.$(basename "$last" .sql)" ;;
+    esac ;;
+  *) echo "docker $*" >> "$L/unknown.log"; exit 99 ;;
+esac
+exit 0

@@ -1,0 +1,50 @@
+sinc
+Copyright 2026 Ververica GmbH
+
+This product is licensed under the Apache License, Version 2.0.
+
+sinc also redistributes, unchanged:
+
+  A set of icons in its workbench (share/ui/index.html): play, stop, copy,
+  add, checkmark outline and error, from IBM Carbon (@carbon/icons 11.93.0,
+  https://github.com/carbon-design-system/carbon), Copyright 2015 IBM Corp.,
+  Apache License 2.0. Their paths are unchanged.
+
+  The Geist and Geist Mono fonts, Medium and Bold (share/ui/fonts/), from
+  Geist 1.9.2 (https://github.com/vercel/geist-font), Copyright 2026 The
+  Geist Project Authors, SIL Open Font License 1.1. The license is in
+  share/ui/fonts/OFL.txt.
+
+When you run sinc, it downloads and starts the following from their own
+official sources, each under its own license:
+
+  Docker images, from Docker Hub:
+    apache/fluss (Apache Fluss), Apache License 2.0
+    apache/fluss-quickstart-flink (Apache Flink with the Apache Fluss and
+      Apache Paimon jars, and the flink-faker connector,
+      https://github.com/knaufk/flink-faker), Apache License 2.0
+    zookeeper (Apache ZooKeeper), Apache License 2.0
+    rustfs/rustfs (RustFS, https://github.com/rustfs/rustfs),
+      Apache License 2.0
+    rustfs/rc (the RustFS S3 client, https://github.com/rustfs/cli),
+      MIT License or Apache License 2.0
+    nginx, BSD 2-Clause License
+    python (Python), Python Software Foundation License
+
+  Jars, from Maven Central:
+    paimon-s3 (Apache Paimon), Apache License 2.0
+    flink-sql-connector-kafka (the Apache Flink Kafka connector),
+      Apache License 2.0
+
+The Docker setup is derived from the Apache Fluss 1.0 quickstart
+(https://fluss.apache.org/docs/quickstart/lakehouse/), Apache License 2.0.
+
+Apache, Apache Flink, Apache Fluss, Apache Paimon, Apache Kafka and Apache
+ZooKeeper are trademarks of The Apache Software Foundation.
+Sinchronia and Ververica are trademarks of Ververica GmbH. The Apache License
+does not grant permission to use these names (see section 6 of the license).
+
+The files share/ui/sinchronia-by-ververica-on-dark.svg and share/ui/favicon.svg
+are the Sinchronia by Ververica logo and symbol. They are trademarks of
+Ververica GmbH, included to brand the workbench, and are not licensed under
+the Apache License.

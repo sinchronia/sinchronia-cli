@@ -1,0 +1,1599 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ververica GmbH
+#
+# sinc: the open Streamhouse on your laptop.
+#
+# Starts Apache Flink, Apache Fluss and an Apache Paimon lake on local,
+# S3-compatible storage with Docker Compose, switches lake tiering on, loads
+# a demo and serves a web UI. Everything it runs is open source.
+#
+# The Docker setup follows the Apache Fluss 1.0 quickstart:
+# https://fluss.apache.org/docs/quickstart/lakehouse/
+#
+set -euo pipefail
+
+SINC_VERSION="1.0.0"
+SINC_REPO="${SINC_REPO:-sinchronia/sinchronia-cli}"           # the GitHub repository releases come from
+SINC_INSTALL_URL="${SINC_INSTALL_URL:-https://github.com/${SINC_REPO}/releases/latest/download/install.sh}"
+
+# One pinned version set. Change these together, never one at a time.
+FLUSS_VERSION="1.0.0"
+FLINK_LINE="1.20"
+PAIMON_S3_VERSION="2.0.0"
+KAFKA_CONNECTOR_VERSION="3.3.0-1.20"
+# Images are pinned by digest, so everyone runs exactly the images that were
+# tested. Docker uses the digest and ignores the tag, which is there for readers.
+# A new tag needs its new digest: when FLUSS_VERSION or FLINK_LINE changes, so do
+# the first two. Use the multi-platform index digest (amd64 and arm64), from:
+#   docker buildx imagetools inspect <image>:<tag>
+FLUSS_IMAGE="apache/fluss:${FLUSS_VERSION}@sha256:ff461b45438033da4fd1c2556d3f978f3603bb3632fe075c2bd57388339a58cb"
+FLINK_IMAGE="apache/fluss-quickstart-flink:${FLINK_LINE}-${FLUSS_VERSION}@sha256:70e67eeea65929cfb939aed89146212cfbda6dd4709aae9764fea1209072fcf9"
+ZOOKEEPER_IMAGE="zookeeper:3.9.2@sha256:43d39109cbd4de394742efbfc162a8a0a93731e806374b71f3865f4ef4460a56"
+RUSTFS_IMAGE="rustfs/rustfs:1.0.0-alpha.83@sha256:1cfa82fb394a7c6a4ffc24f5333b52afee608d258503f94b37fcce5cc965c896"
+RUSTFS_RC_IMAGE="rustfs/rc:v0.1.36@sha256:ab024bfebee49a750ce886b4c70963ccd9ddaa03f491704a90710641d7a26699"
+UI_IMAGE="nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
+AGENT_IMAGE="python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"
+MAVEN="https://repo.maven.apache.org/maven2"
+# The SHA-256 of each jar. sinc refuses a jar that does not match, also one it
+# downloaded before. A new version needs its new hash. Maven Central publishes
+# no SHA-256 for these jars, so check the release manager's signature first:
+#   gpg --import KEYS   (https://downloads.apache.org/flink/KEYS or .../paimon/KEYS)
+#   gpg --verify <jar>.asc <jar>   (the .asc is next to the jar on Maven Central)
+#   shasum -a 256 <jar>
+# Keep these above KAFKA_URL: scripts/e2e-pick.sh runs every demo when a line
+# between "One pinned version set" and KAFKA_URL changes.
+PAIMON_S3_SHA256="a5f79d5c5d60e14e6da7366f3f34f65a489495644e44a205291611af56ce52f0"
+KAFKA_SHA256="1086f3eee73d727e234860fcd03adafc0d76f2fc70a25d39c36427693fff749d"
+PAIMON_S3_JAR="paimon-s3-${PAIMON_S3_VERSION}.jar"
+PAIMON_S3_URL="${MAVEN}/org/apache/paimon/paimon-s3/${PAIMON_S3_VERSION}/${PAIMON_S3_JAR}"
+KAFKA_JAR="flink-sql-connector-kafka-${KAFKA_CONNECTOR_VERSION}.jar"
+KAFKA_URL="${MAVEN}/org/apache/flink/flink-sql-connector-kafka/${KAFKA_CONNECTOR_VERSION}/${KAFKA_JAR}"
+
+SINC_HOME="${SINC_HOME:-$HOME/.sinc}"
+CONFIG="$SINC_HOME/config.env"
+PROJECT="sinc"
+SELF="${BASH_SOURCE[0]}"
+
+# Ports: an explicit SINC_*_PORT wins, then what the last "sinc up" saved, then
+# the defaults. "sinc up" moves to the next free port if one is taken.
+FLINK_PORT="${SINC_FLINK_PORT:-}"; S3_PORT="${SINC_S3_PORT:-}"
+S3_CONSOLE_PORT="${SINC_S3_CONSOLE_PORT:-}"; UI_PORT="${SINC_UI_PORT:-}"; AGENT_PORT="${SINC_AGENT_PORT:-}"
+SAVED_FLINK_PORT=""; SAVED_S3_PORT=""; SAVED_S3_CONSOLE_PORT=""; SAVED_UI_PORT=""; SAVED_AGENT_PORT=""; SAVED_SLOTS=""
+if [ -f "$CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+fi
+FLINK_PORT="${FLINK_PORT:-${SAVED_FLINK_PORT:-8083}}"; FLINK_PORT="${FLINK_PORT:-8083}"
+S3_PORT="${S3_PORT:-${SAVED_S3_PORT:-9000}}"; S3_PORT="${S3_PORT:-9000}"
+S3_CONSOLE_PORT="${S3_CONSOLE_PORT:-${SAVED_S3_CONSOLE_PORT:-9001}}"; S3_CONSOLE_PORT="${S3_CONSOLE_PORT:-9001}"
+UI_PORT="${UI_PORT:-${SAVED_UI_PORT:-8090}}"; UI_PORT="${UI_PORT:-8090}"
+AGENT_PORT="${AGENT_PORT:-${SAVED_AGENT_PORT:-8091}}"; AGENT_PORT="${AGENT_PORT:-8091}"
+SLOTS="${SINC_SLOTS:-${SAVED_SLOTS:-10}}"; SLOTS="${SLOTS:-10}"      # Flink task slots: every job needs at least one
+
+# Credentials for the bundled object storage. The first "sinc up" makes a random
+# secret for this install and keeps it in $S3_SECRET_FILE. "sinc down" keeps it too.
+S3_KEY="sinc"
+S3_SECRET_FILE="$SINC_HOME/s3-secret"
+S3_SECRET=""
+if [ -f "$S3_SECRET_FILE" ]; then S3_SECRET="$(cat "$S3_SECRET_FILE")"; fi
+
+LONG_RUNNING="rustfs coordinator-server tablet-server zookeeper jobmanager taskmanager sql-gateway agent ui"
+EXPECTED_CONTAINERS=9
+MIN_MEMORY_GB=8
+DEFAULT_DEMO="orders"
+
+# ---------------------------------------------------------------- output ----
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  BOLD=$'\033[1m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; DIM=$'\033[2m'; RESET=$'\033[0m'
+else
+  BOLD=""; YELLOW=""; RED=""; DIM=""; RESET=""
+fi
+
+ok()   { printf '%s✓%s %-20s %s\n' "$YELLOW" "$RESET" "$1" "$2"; }
+warn() { printf '%s!%s %-20s %s\n' "$YELLOW" "$RESET" "$1" "$2"; }
+bad()  { printf '%s✗%s %-20s %s\n' "$RED" "$RESET" "$1" "$2"; }
+say()  { printf '%s\n' "$*"; }
+note() { printf '%s%s%s\n' "$DIM" "$*" "$RESET"; }
+die()  { printf '%ssinc:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+
+# Run a slow step quietly: output goes to a log, the terminal shows a spinner
+# with the seconds elapsed. Returns the step's exit status.
+# Set STEP_DETAIL to the name of a function and the spinner shows what it
+# prints next to the timer, refreshed every two seconds.
+STEP_DETAIL=""
+run_step() {
+  local label="$1" log="$2"; shift 2
+  mkdir -p "$(dirname "$log")"
+  if [ -t 1 ]; then
+    "$@" >>"$log" 2>&1 &
+    local pid=$! i=0 start=$SECONDS frames='|/-\' detail="" line cols
+    cols="$(tput cols 2>/dev/null || echo 80)"; case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ -n "$STEP_DETAIL" ] && [ $((i % 10)) -eq 0 ]; then detail="$("$STEP_DETAIL" 2>/dev/null || true)"; fi
+      line="${frames:$((i % 4)):1} $(printf '%-20s' "$label") $((SECONDS - start))s  $detail"
+      printf '\r\033[K%s' "${line:0:$((cols - 1))}"       # never longer than the terminal is wide
+      i=$((i + 1)); sleep 0.2
+    done
+    printf '\r\033[K'
+    STEP_DETAIL=""
+    wait "$pid"
+  else
+    STEP_DETAIL=""
+    "$@" >>"$log" 2>&1
+  fi
+}
+
+# ----------------------------------------------------------------- assets ---
+# In a release, the share/ folder travels inside this file as a payload after
+# the __SINC_PAYLOAD__ line. In a source checkout it sits next to the script.
+
+share_dir() {
+  local here
+  here="$(cd "$(dirname "$SELF")" && pwd)"
+  if [ -d "$here/share/demos" ]; then printf '%s\n' "$here/share"; return; fi
+  local target="$SINC_HOME/.share/$SINC_VERSION"
+  if [ ! -d "$target/demos" ]; then
+    grep -q '^__SINC_PAYLOAD__$' "$SELF" || die "This copy of sinc has no bundled files. Reinstall it."
+    mkdir -p "$target"
+    sed '1,/^__SINC_PAYLOAD__$/d' "$SELF" | base64 --decode | tar -xzf - -C "$target" \
+      || die "Could not unpack the bundled files."
+  fi
+  printf '%s\n' "$target"
+}
+
+render() {   # render <template> <output>: fill in the @@TOKENS@@
+  sed -e "s|@@SINC_VERSION@@|${SINC_VERSION}|g" \
+      -e "s|@@FLUSS_IMAGE@@|${FLUSS_IMAGE}|g" -e "s|@@FLINK_IMAGE@@|${FLINK_IMAGE}|g" \
+      -e "s|@@ZOOKEEPER_IMAGE@@|${ZOOKEEPER_IMAGE}|g" -e "s|@@RUSTFS_IMAGE@@|${RUSTFS_IMAGE}|g" \
+      -e "s|@@RUSTFS_RC_IMAGE@@|${RUSTFS_RC_IMAGE}|g" -e "s|@@UI_IMAGE@@|${UI_IMAGE}|g" \
+      -e "s|@@PAIMON_S3_JAR@@|${PAIMON_S3_JAR}|g" -e "s|@@KAFKA_JAR@@|${KAFKA_JAR}|g" \
+      -e "s|@@FLINK_PORT@@|${FLINK_PORT}|g" -e "s|@@S3_PORT@@|${S3_PORT}|g" \
+      -e "s|@@S3_CONSOLE_PORT@@|${S3_CONSOLE_PORT}|g" -e "s|@@UI_PORT@@|${UI_PORT}|g" \
+      -e "s|@@AGENT_IMAGE@@|${AGENT_IMAGE}|g" -e "s|@@AGENT_PORT@@|${AGENT_PORT}|g" -e "s|@@SLOTS@@|${SLOTS}|g" \
+      -e "s|@@S3_KEY@@|${S3_KEY}|g" -e "s|@@S3_SECRET@@|${S3_SECRET}|g" "$1" > "$2"
+}
+
+sha256_of() {   # prints nothing when this machine has no tool for it
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | sed 's/.*= *//'
+  fi
+}
+
+# fetch_jar <url> <file> <sha256>: download once, and check the pinned hash
+# every time, also for a jar downloaded before. A jar that does not match is
+# downloaded again, and refused if it still does not match.
+fetch_jar() {
+  local url="$1" file="$2" want="$3" name got
+  name="$(basename "$file")"
+  [ -n "$(sha256_of /dev/null)" ] || { echo "Can't check $name: this machine has no shasum, sha256sum or openssl. Install one, then run: $JAR_RETRY"; return 1; }
+  if [ -s "$file" ] && [ ! -L "$file" ] && [ "$(sha256_of "$file")" = "$want" ]; then return 0; fi
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    echo "$name changed since it was downloaded. Downloading it again."; rm -f "$file"
+    # A running container keeps the old file until it starts again. cmd_up says so.
+    mkdir -p "$SINC_HOME/state"; : > "$SINC_HOME/state/jar-replaced"
+  fi
+  echo "Downloading $name"
+  rm -f "$file.part"
+  curl -fsSL -o "$file.part" "$url" || { rm -f "$file.part"; echo "Download failed: $url. $(jar_help)"; return 1; }
+  got="$(sha256_of "$file.part")"
+  if [ "$got" != "$want" ]; then
+    rm -f "$file.part"
+    echo "Refusing $name: its SHA-256 is $got, sinc expects $want. $(jar_help)"
+    return 1
+  fi
+  mv "$file.part" "$file"
+}
+
+# sinc downloads a changed jar again by itself, so a jar that still fails came
+# like that from the network: a proxy, a broken connection, or the source.
+JAR_RETRY="sinc up"       # the command that tries again; "sinc start" sets its own
+jar_help() { printf 'Check your network or proxy, then run: %s. If it keeps happening, report it at https://github.com/%s/issues' "$JAR_RETRY" "$SINC_REPO"; }
+
+# die_jar <log> <lines it had before> <message>: dies with the jar problem the
+# step wrote to its log, if it wrote one, or else with the message.
+die_jar() {
+  local line
+  line="$(tail -n +"$(($2 + 1))" "$1" 2>/dev/null | grep -E "^(Refusing|Download failed|Can't check) " | tail -n 1 || true)"
+  if [ -n "$line" ]; then die "$line"; fi
+  die "$3"
+}
+log_lines() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
+
+fetch_jars() {
+  mkdir -p "$SINC_HOME/lib"
+  fetch_jar "$PAIMON_S3_URL" "$SINC_HOME/lib/$PAIMON_S3_JAR" "$PAIMON_S3_SHA256" &&
+    fetch_jar "$KAFKA_URL" "$SINC_HOME/lib/$KAFKA_JAR" "$KAFKA_SHA256"
+}
+
+MY_DEMOS="$SINC_HOME/my-demos"      # demos you made yourself: sinc demo new <name>
+demo_names() {
+  local d
+  for d in "$(share_dir)"/demos/*/; do basename "$d"; done
+  if [ -d "$MY_DEMOS" ]; then for d in "$MY_DEMOS"/*/; do [ -f "${d}demo.env" ] && [ ! -d "$(share_dir)/demos/$(basename "$d")" ] && basename "$d"; done; fi
+  return 0
+}
+demo_dir() { if [ -d "$(share_dir)/demos/$1" ]; then printf '%s\n' "$(share_dir)/demos/$1"; else printf '%s\n' "$MY_DEMOS/$1"; fi; }
+
+# What a coding agent needs in a demo of your own: an AGENTS.md (and a CLAUDE.md
+# that reads it) and copies of sinc's skills where Codex and Claude Code look.
+# Copies, not links: every release unpacks to its own folder, so a link would
+# point at the old version after "sinc update". "sinc up" writes them again.
+write_agent_files() {   # write_agent_files <demo name> <demo folder>
+  local name="$1" dir="$2" share where skill path
+  share="$(share_dir)"
+  # These paths belong to sinc. A link on one of them is replaced, not followed,
+  # so a write never lands outside the demo folder (in ~/.claude, for example).
+  for path in "$dir/AGENTS.md" "$dir/CLAUDE.md"; do
+    if [ -L "$path" ]; then rm -f "$path"; fi
+  done
+  sed -e "s/__NAME__/${name}/g" "$share/demo-template/AGENTS.md" > "$dir/AGENTS.md"
+  printf '%s\n' '<!-- SPDX-License-Identifier: Apache-2.0 -->' '<!-- Written by sinc. "sinc up" replaces this file. -->' '@AGENTS.md' > "$dir/CLAUDE.md"
+  for where in .agents .claude; do
+    for skill in "$share"/skills/*/; do
+      skill="$(basename "$skill")"
+      for path in "$dir/$where" "$dir/$where/skills" "$dir/$where/skills/$skill" "$dir/$where/skills/$skill/SKILL.md"; do
+        if [ -L "$path" ]; then rm -f "$path"; fi
+      done
+      mkdir -p "$dir/$where/skills/$skill"
+      # The skill's frontmatter must stay first, so the note goes right after it.
+      awk '{ print } /^---$/ && ++n == 2 { print ""; print "<!-- Written by sinc. \"sinc up\" replaces this file. -->" }' \
+        "$share/skills/$skill/SKILL.md" > "$dir/$where/skills/$skill/SKILL.md"
+    done
+  done
+}
+
+prepare_files() {
+  local share name
+  share="$(share_dir)"
+  mkdir -p "$SINC_HOME/lib" "$SINC_HOME/sql/demos" "$SINC_HOME/logs" "$SINC_HOME/ui/demos" "$SINC_HOME/ui/demos" "$SINC_HOME/agent" "$SINC_HOME/ui/samples" "$SINC_HOME/ui/pipelines" "$SINC_HOME/state" \
+           "$SINC_HOME/data" "$SINC_HOME/pipelines"
+  # Demos that are no longer part of sinc must not linger from an earlier version.
+  rm -f "$SINC_HOME/ui/demos/"*.json "$SINC_HOME/ui/demos/"*.sql "$SINC_HOME/sql/demos/"*.sql
+  fetch_jars || return 1
+
+  render "$share/compose.yml.tmpl" "$SINC_HOME/docker-compose.yml"
+  render "$share/nginx.conf" "$SINC_HOME/nginx.conf"
+  cp "$share/agent/server.py" "$SINC_HOME/agent/server.py"
+  cp "$share/ui/index.html" "$SINC_HOME/ui/index.html"
+  cp "$share/ui/sinchronia-by-ververica-on-dark.svg" "$share/ui/favicon.svg" "$SINC_HOME/ui/"
+  mkdir -p "$SINC_HOME/ui/fonts"
+  cp "$share"/ui/fonts/* "$SINC_HOME/ui/fonts/"
+  render "$share/sql/session.sql.tmpl" "$SINC_HOME/sql/session.sql"
+
+  local list=""
+  for name in $(demo_names); do
+    render "$(demo_dir "$name")/demo.sql.tmpl" "$SINC_HOME/sql/demos/$name.sql"
+    cp "$(demo_dir "$name")/peek.sql" "$SINC_HOME/sql/demos/$name.peek.sql"
+    cp "$(demo_dir "$name")/notebook.json" "$SINC_HOME/ui/demos/$name.json"
+    cp "$SINC_HOME/sql/demos/$name.sql" "$SINC_HOME/ui/demos/$name.sql"
+    if [ ! -d "$share/demos/$name" ]; then write_agent_files "$name" "$MY_DEMOS/$name"; fi
+    if [ "$name" = "$DEFAULT_DEMO" ]; then list="\"$name\"${list:+, }${list}"; else list="${list}${list:+, }\"$name\""; fi
+  done
+  printf '[%s]\n' "$list" > "$SINC_HOME/ui/demos/index.json"
+  cp "$share"/samples/* "$SINC_HOME/ui/samples/"
+  [ -f "$SINC_HOME/ui/activity.jsonl" ] || : > "$SINC_HOME/ui/activity.jsonl"
+
+  cat > "$SINC_HOME/ui/config.json" <<EOF
+{"sinc": "${SINC_VERSION}", "fluss": "${FLUSS_VERSION}", "flink": "${FLINK_LINE}", "paimon": "${PAIMON_S3_VERSION}",
+ "flinkUrl": "http://localhost:${FLINK_PORT}", "storageUrl": "http://localhost:${S3_CONSOLE_PORT}",
+ "agentUrl": "http://localhost:${AGENT_PORT}/mcp", "slots": ${SLOTS},
+ "s3Key": "${S3_KEY}", "s3Secret": "${S3_SECRET}"}
+EOF
+}
+
+# --------------------------------------------------------------- helpers ----
+
+# One line per thing sinc did, for the "Activity" view in the web UI.
+activity() {   # activity <what happened> [path of the SQL under ui/, if any]
+  [ -d "$SINC_HOME/ui" ] || return 0
+  local what sql
+  what="$(printf '%s' "$1" | tr -d '"\\\n')"; sql="$(printf '%s' "${2:-}" | tr -d '"\\\n')"
+  printf '{"t": %s, "what": "%s", "sql": "%s"}\n' "$(date +%s)" "$what" "$sql" >> "$SINC_HOME/ui/activity.jsonl"
+}
+
+compose() {
+  docker compose -p "$PROJECT" --project-directory "$SINC_HOME" \
+    -f "$SINC_HOME/docker-compose.yml" "$@"
+}
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 || die "Docker is not installed. See https://docs.docker.com/get-docker/"
+  docker info >/dev/null 2>&1 || die "Docker is installed but not running. Start Docker and try again."
+  docker compose version >/dev/null 2>&1 || die "The Docker Compose plugin (v2) is missing."
+  command -v curl >/dev/null 2>&1 || die "curl is required."
+}
+
+require_files() { [ -f "$SINC_HOME/docker-compose.yml" ] || die "No Streamhouse found in $SINC_HOME. Run: sinc up"; }
+
+# Each install gets its own random secret for the object storage.
+choose_s3_secret() {
+  if [ -f "$S3_SECRET_FILE" ]; then
+    case "$S3_SECRET" in ''|*[!0-9a-f]*) die "$S3_SECRET_FILE does not hold a password sinc made. Remove it, then run: sinc down && sinc up (deletes the data)" ;; esac
+    chmod 600 "$S3_SECRET_FILE" || die "Could not make $S3_SECRET_FILE readable only by you. Fix it with: chmod 600 $S3_SECRET_FILE"
+    return 0
+  fi
+  S3_SECRET="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  case "$S3_SECRET" in ''|*[!0-9a-f]*) die "Could not make a password for the object storage." ;; esac
+  mkdir -p "$SINC_HOME"
+  (umask 077; printf '%s\n' "$S3_SECRET" > "$S3_SECRET_FILE") || die "Could not write $S3_SECRET_FILE"
+}
+
+flink_get() { curl -fsS --max-time 5 "http://localhost:${FLINK_PORT}$1" 2>/dev/null; }
+
+# One Flink job per line: name and state stay on the same line.
+flink_jobs() { flink_get /jobs/overview | tr '{' '\n' | grep '"jid"' || true; }
+
+running_containers() {
+  # shellcheck disable=SC2086
+  compose ps --status running --quiet $LONG_RUNNING 2>/dev/null | grep -c . || true
+}
+
+taskmanagers() { flink_get /overview | grep -o '"taskmanagers":[0-9]*' | cut -d: -f2 || true; }
+tiering_running() { flink_jobs | grep -i 'tiering' | grep -q '"state":"RUNNING"'; }
+job_running() { flink_jobs | grep -- "$1" | grep -q '"state":"RUNNING"'; }
+running_job_count() { flink_jobs | grep -c '"state":"RUNNING"' || true; }
+
+# Jobs that still hold resources: running, starting or restarting.
+ACTIVE_STATES='"state":"(RUNNING|RESTARTING|CREATED|INITIALIZING|FAILING|RECONCILING)"'
+active_job_ids() {   # active_job_ids <job name prefix>: one job id per line
+  flink_jobs | grep -E "$ACTIVE_STATES" | grep -- "\"name\":\"$1" | sed -n 's/.*"jid":"\([^"]*\)".*/\1/p'
+}
+demo_active() { [ -n "$(active_job_ids "$(demo_var "$1" DEMO_PREFIX)")" ]; }
+demo_stopped() { ! demo_active "$1"; }
+
+demo_job_count() { grep -c "^SET 'pipeline.name' = '" "$(demo_dir "$1")/demo.sql.tmpl" || true; }
+
+slots_per_job() {   # measured on what runs now; one if nothing runs
+  local n; read_capacity; n="$(running_job_count)"
+  if [ "${n:-0}" -gt 0 ] && [ "$CAP_TOTAL" -gt 0 ]; then n=$(( (CAP_TOTAL - CAP_FREE + n - 1) / n )); [ "$n" -lt 1 ] && n=1; printf '%s\n' "$n"; else printf '1\n'; fi
+}
+
+# One word for a demo, from the states of its Flink jobs: stopped, running, starting, restarting, partly.
+demo_status() {
+  local prefix lines active running troubled want
+  prefix="$(demo_var "$1" DEMO_PREFIX)"; want="$(demo_job_count "$1")"
+  lines="$(flink_jobs | grep "\"name\":\"${prefix}" || true)"
+  active="$(printf '%s\n' "$lines" | grep -E "$ACTIVE_STATES" | grep -c . || true)"
+  running="$(printf '%s\n' "$lines" | grep -c '"state":"RUNNING"' || true)"
+  troubled="$(printf '%s\n' "$lines" | grep -cE '"state":"(RESTARTING|FAILING)"' || true)"
+  if [ "$active" -eq 0 ]; then printf 'stopped\n'
+  elif [ "$troubled" -gt 0 ]; then printf 'restarting\n'
+  elif [ "$running" -ge "$want" ]; then printf 'running\n'
+  elif [ "$running" -lt "$active" ]; then printf 'starting\n'
+  else printf 'partly\n'; fi
+}
+
+# Why a job is in trouble: the last cause Flink recorded for it, in one line.
+job_reason() {
+  flink_get "/jobs/$1/exceptions?maxExceptions=1" 2>/dev/null \
+    | sed -n 's/.*"root-exception":"\(.*\)","timestamp".*/\1/p' \
+    | sed 's/\\n/\
+/g; s/\\t/ /g; s/\\"/"/g' \
+    | { grep -E '^(Caused by: )?[A-Za-z0-9_.$]+(Exception|Error)' || true; } | tail -n 1 \
+    | sed -E 's/^Caused by: //; s/^[A-Za-z0-9_.$]+(Exception|Error):? ?//' | cut -c1-240
+}
+
+troubled_jobs() {   # prints one line per job that is restarting or failing, with the reason
+  local line jid name state reason n=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    jid="$(job_str "$line" jid)"; name="$(job_str "$line" name)"; state="$(job_str "$line" state)"
+    reason="$(job_reason "$jid")"
+    bad "Job $name" "$(printf '%s' "$state" | tr '[:upper:]' '[:lower:]')${reason:+: $reason}"
+    n=$((n + 1))
+  done <<EOF
+$(flink_jobs | grep -E '"state":"(RESTARTING|FAILING|FAILED)"' || true)
+EOF
+  return 0
+}
+
+stop_demo() {   # stop_demo <name>: cancel its Flink jobs; the tables and rows stay
+  local jid
+  for jid in $(active_job_ids "$(demo_var "$1" DEMO_PREFIX)"); do
+    curl -fsS -o /dev/null --max-time 10 -X PATCH "http://localhost:${FLINK_PORT}/jobs/${jid}?mode=cancel" || return 1
+  done
+  wait_for 60 demo_stopped "$1"
+}
+
+# ---- capacity: Flink has a fixed number of slots, and every job needs at least one ----
+
+job_str() { printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+job_num() { printf '%s\n' "$1" | sed -n "s/.*\"$2\":\(-\{0,1\}[0-9][0-9]*\).*/\1/p" | head -n 1; }
+
+active_jobs_table() {   # one line per job that holds or wants a slot: start|jid|state|name, oldest first
+  local line
+  flink_jobs | grep -E "$ACTIVE_STATES" | while IFS= read -r line; do
+    printf '%s|%s|%s|%s\n' "$(job_num "$line" start-time)" "$(job_str "$line" jid)" "$(job_str "$line" state)" "$(job_str "$line" name)"
+  done | sort -t'|' -k1,1n
+}
+
+read_capacity() {   # sets CAP_TOTAL, CAP_FREE, CAP_ACTIVE and CAP_WAITING
+  local overview table
+  overview="$(flink_get /overview || true)"
+  CAP_TOTAL="$(printf '%s' "$overview" | grep -o '"slots-total":[0-9]*' | cut -d: -f2 || true)"; CAP_TOTAL="${CAP_TOTAL:-0}"
+  CAP_FREE="$(printf '%s' "$overview" | grep -o '"slots-available":[0-9]*' | cut -d: -f2 || true)"; CAP_FREE="${CAP_FREE:-0}"
+  table="$(active_jobs_table)"
+  CAP_ACTIVE="$(printf '%s\n' "$table" | grep -c . || true)"
+  CAP_WAITING="$(printf '%s\n' "$table" | grep . | grep -vc '|RUNNING|' || true)"
+}
+
+# Prints one line about capacity. Returns 1 when jobs are waiting for a slot.
+check_capacity() {
+  read_capacity
+  if [ "$CAP_TOTAL" -eq 0 ]; then return 0; fi
+  if { [ "$CAP_WAITING" -gt 0 ] && [ "$CAP_FREE" -eq 0 ]; } || [ "$CAP_ACTIVE" -gt "$CAP_TOTAL" ]; then
+    bad "Flink capacity" "over the limit: ${CAP_ACTIVE} jobs want a slot, there are ${CAP_TOTAL}, and ${CAP_WAITING} are waiting. Fix: sinc cleanup"
+    return 1
+  elif [ "$CAP_FREE" -eq 0 ]; then
+    warn "Flink capacity" "full: all ${CAP_TOTAL} slots are in use. The next job would wait. Free some with: sinc cleanup"
+  else
+    ok "Flink capacity" "$((CAP_TOTAL - CAP_FREE)) of ${CAP_TOTAL} slots in use"
+  fi
+}
+
+demo_var() {   # demo_var <demo> <VARIABLE>
+  local file
+  file="$(demo_dir "$1")/demo.env"
+  [ -f "$file" ] || return 1
+  # shellcheck disable=SC1090
+  ( . "$file"; eval "printf '%s\n' \"\${$2}\"" )
+}
+
+active_demo() {   # print the demo whose pipeline is running, if any
+  local name jobs
+  jobs="$(flink_jobs)"
+  for name in $(demo_names); do
+    if printf '%s\n' "$jobs" | grep -- "$(demo_var "$name" DEMO_MARKER)" | grep -q '"state":"RUNNING"'; then
+      printf '%s\n' "$name"; return 0
+    fi
+  done
+  return 1
+}
+
+wait_for() {   # wait_for <seconds> <command...>
+  local limit="$1" waited=0; shift
+  until "$@" >/dev/null 2>&1; do
+    waited=$((waited + 2))
+    [ "$waited" -ge "$limit" ] && return 1
+    sleep 2
+  done
+}
+
+# What the spinner shows while it waits.
+containers_detail() {
+  local up service waiting="" n=0
+  up="$(compose ps --status running --services 2>/dev/null || true)"
+  for service in $LONG_RUNNING; do
+    if printf '%s\n' "$up" | grep -qx "$service"; then n=$((n + 1)); else waiting="${waiting}${waiting:+, }${service}"; fi
+  done
+  printf '%s of %s containers running%s' "$n" "$EXPECTED_CONTAINERS" "${waiting:+, waiting for $waiting}"
+}
+flink_detail() { local tm; tm="$(taskmanagers)"; printf 'Flink workers connected: %s' "${tm:-0}"; }
+jobs_detail() { printf '%s Flink jobs running' "$(running_job_count)"; }
+
+ALL_IMAGES="$FLUSS_IMAGE $FLINK_IMAGE $ZOOKEEPER_IMAGE $RUSTFS_IMAGE $RUSTFS_RC_IMAGE $UI_IMAGE $AGENT_IMAGE"
+missing_images() {   # how many of the images are not on this machine yet
+  local image n=0
+  for image in $ALL_IMAGES; do docker image inspect "$image" >/dev/null 2>&1 || n=$((n + 1)); done
+  printf '%s\n' "$n"
+}
+
+flink_ready() { local tm; tm="$(taskmanagers)"; [ -n "$tm" ] && [ "$tm" -ge 1 ]; }
+all_containers_running() { [ "$(running_containers)" -ge "$EXPECTED_CONTAINERS" ]; }
+
+run_sql_file() {   # run_sql_file <path inside $SINC_HOME/sql or /pipelines mount>
+  compose run --rm -T sql-client /opt/flink/bin/sql-client.sh -f "$1" </dev/null
+}
+
+open_in_browser() {
+  if command -v open >/dev/null 2>&1; then open "$1"
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1 &
+  else return 1; fi
+}
+
+# ------------------------------------------------------------- preflight ----
+
+port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
+
+free_port_from() {   # first free port at or after $1 (gives up after 20 tries)
+  local port="$1" tries=0
+  while port_in_use "$port"; do
+    port=$((port + 1)); tries=$((tries + 1))
+    [ "$tries" -ge 20 ] && return 1
+  done
+  printf '%s\n' "$port"
+}
+
+save_config() {
+  mkdir -p "$SINC_HOME"
+  cat > "$CONFIG" <<CFG
+# Written by sinc. Ports chosen by the last "sinc up".
+SAVED_FLINK_PORT=${FLINK_PORT}
+SAVED_S3_PORT=${S3_PORT}
+SAVED_S3_CONSOLE_PORT=${S3_CONSOLE_PORT}
+SAVED_UI_PORT=${UI_PORT}
+SAVED_AGENT_PORT=${AGENT_PORT}
+SAVED_SLOTS=${SLOTS}
+CFG
+}
+
+# Only called while nothing of ours is running, so a busy port is someone else's.
+choose_ports() {
+  local wanted picked
+  wanted="$FLINK_PORT"; picked="$(free_port_from "$wanted")" || die "No free port near $wanted for Flink."
+  [ "$picked" != "$wanted" ] && warn "Port $wanted" "busy, Flink dashboard moves to $picked"
+  FLINK_PORT="$picked"
+  wanted="$S3_PORT"; picked="$(free_port_from "$wanted")" || die "No free port near $wanted for object storage."
+  [ "$picked" != "$wanted" ] && warn "Port $wanted" "busy, object storage moves to $picked"
+  S3_PORT="$picked"
+  wanted="$S3_CONSOLE_PORT"
+  [ "$wanted" = "$S3_PORT" ] && wanted=$((wanted + 1))
+  picked="$(free_port_from "$wanted")" || die "No free port near $wanted for the storage console."
+  [ "$picked" != "$S3_CONSOLE_PORT" ] && warn "Port $S3_CONSOLE_PORT" "busy, storage console moves to $picked"
+  S3_CONSOLE_PORT="$picked"
+  wanted="$UI_PORT"; picked="$(free_port_from "$wanted")" || die "No free port near $wanted for the web UI."
+  [ "$picked" != "$wanted" ] && warn "Port $wanted" "busy, web UI moves to $picked"
+  UI_PORT="$picked"
+  wanted="$AGENT_PORT"
+  [ "$wanted" = "$UI_PORT" ] && wanted=$((wanted + 1))
+  picked="$(free_port_from "$wanted")" || die "No free port near $wanted for the agent endpoint."
+  [ "$picked" != "$AGENT_PORT" ] && warn "Port $AGENT_PORT" "busy, agent endpoint moves to $picked"
+  AGENT_PORT="$picked"
+  save_config
+}
+
+docker_memory_gb() {
+  local bytes
+  bytes="$(docker info --format '{{.MemTotal}}' 2>/dev/null || true)"
+  case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' $(( (bytes + 536870912) / 1073741824 ))
+}
+
+check_memory() {
+  local gb
+  if gb="$(docker_memory_gb)"; then
+    if [ "$gb" -ge "$MIN_MEMORY_GB" ]; then ok "Docker" "ready, ${gb} GB memory"
+    elif [ "$gb" -lt 4 ]; then
+      bad "Docker" "only ${gb} GB memory"
+      die "That is too little to start. Give Docker ${MIN_MEMORY_GB} GB (Docker Desktop: Settings, Resources, Memory), then run sinc up again."
+    else warn "Docker" "only ${gb} GB memory. ${MIN_MEMORY_GB} GB is safer if things crash."; fi
+  else
+    ok "Docker" "ready"
+  fi
+}
+
+# Which long-running services are not running, and what they last said.
+explain_failure() {
+  local up service
+  up="$(compose ps --status running --services 2>/dev/null || true)"
+  for service in $LONG_RUNNING; do
+    if ! printf '%s\n' "$up" | grep -qx "$service"; then
+      bad "$service" "not running. Last lines of its log:"
+      compose logs --no-color --tail 12 "$service" 2>/dev/null | sed 's/^/    /' || true
+    fi
+  done
+}
+
+# -------------------------------------------------------------- commands ----
+
+start_tiering() {
+  # The tiering job asks Fluss for 1 due lake table per poll interval (Fluss default: 30s),
+  # and Fluss keeps every lake table in that queue, also the tables of stopped demos. With
+  # all demos tried (every lake table at 30s freshness), a new table waited about 200 seconds
+  # at 10s; at 1s it reaches the lake about 31 seconds after CREATE TABLE, close to its
+  # freshness. A second tiering job helps less (about 100 seconds) and costs a slot. The cost
+  # of 1s: about 6 jobmanager log lines a second, which compose.yml caps.
+  # The limit: a table with new rows is followed at once by the next, but a table without
+  # new rows (a stopped demo's) takes a whole poll. So 1 job at 1s keeps up with about 30
+  # lake tables at 30s freshness. Past that, more tiering jobs would be the next step.
+  # Fluss counts a table's freshness from the end of its last commit, so with the dial at
+  # 10 seconds a commit comes 10 seconds after the last one, plus up to 1 second to poll.
+  compose exec -T jobmanager /opt/flink/bin/flink run -d \
+    "/opt/flink/opt/fluss-flink-tiering-${FLUSS_VERSION}.jar" \
+    --fluss.bootstrap.servers coordinator-server:9123 \
+    --datalake.format paimon \
+    --datalake.paimon.metastore filesystem \
+    --datalake.paimon.warehouse s3://fluss/paimon \
+    --datalake.paimon.s3.endpoint http://rustfs:9000 \
+    --datalake.paimon.s3.access.key "$S3_KEY" \
+    --datalake.paimon.s3.secret.key "$S3_SECRET" \
+    --datalake.paimon.s3.path.style.access true \
+    --fluss.tiering.poll.table.interval 1s </dev/null
+}
+
+start_tiering_with_retry() {
+  local attempt=0
+  until start_tiering; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -ge 5 ] && return 1
+    sleep 5
+  done
+  wait_for 90 tiering_running
+}
+
+ensure_tiering() {
+  if tiering_running; then
+    ok "Tiering to lake" "running"
+  elif STEP_DETAIL=jobs_detail && run_step "Starting tiering" "$SINC_HOME/logs/tiering.log" start_tiering_with_retry; then
+    activity "sinc: started the tiering job that moves rows from Fluss into the Paimon lake"
+    ok "Tiering to lake" "running"
+  else
+    bad "Tiering to lake" "did not start"
+    die "See $SINC_HOME/logs/tiering.log"
+  fi
+}
+
+load_demo() {   # load_demo <name>
+  activity "sinc demo $1: created the tables and started the pipelines" "demos/$1.sql"
+  run_sql_file "/opt/sinc/sql/demos/$1.sql" \
+    || echo "sinc: the SQL client reported a problem, checking what started anyway"
+  wait_for 90 job_running "$(demo_var "$1" DEMO_MARKER)"
+}
+
+print_next() {
+  say ""
+  say "  ${BOLD}Web UI            http://localhost:${UI_PORT}${RESET}"
+  say "  Agent endpoint    http://localhost:${AGENT_PORT}/mcp   (connect an AI agent: sinc agent)"
+  say "  Flink dashboard   http://localhost:${FLINK_PORT}"
+  say ""
+  say "  ${BOLD}sinc ui${RESET}       open the workbench: demos, notebooks, SQL, pipeline"
+  if active_demo >/dev/null; then
+    say "  ${BOLD}sinc peek${RESET}     one table, read from the lake and from lake plus live stream"
+  else
+    say "  ${BOLD}sinc demo${RESET}     load a streaming demo"
+  fi
+  say "  ${BOLD}sinc load${RESET}     bring your own CSV file"
+  say "  ${BOLD}sinc down${RESET}     stop and remove everything"
+}
+
+cmd_up() {
+  local with_demo="" arg quiet="${SINC_QUIET:-0}" want_slots="" before_slots="$SLOTS"
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --demo) with_demo="$DEFAULT_DEMO" ;;
+      --demo=*) with_demo="${arg#--demo=}" ;;
+      --slots) want_slots="${1:-}"; shift || true ;;
+      --slots=*) want_slots="${arg#--slots=}" ;;
+      --quiet|-q) quiet=1 ;;
+      *) die "Unknown option for up: $arg" ;;
+    esac
+  done
+  if [ -n "$want_slots" ]; then
+    case "$want_slots" in ''|*[!0-9]*) die "--slots needs a number, for example: sinc up --slots 20" ;; esac
+    if [ "$want_slots" -lt 2 ] || [ "$want_slots" -gt 200 ]; then die "--slots must be between 2 and 200."; fi
+    SLOTS="$want_slots"; save_config
+  fi
+  if [ -n "$with_demo" ]; then demo_var "$with_demo" DEMO_TITLE >/dev/null || die "Unknown demo: $with_demo. See: sinc demos"; fi
+
+  require_docker
+  say "${BOLD}sinc ${SINC_VERSION}${RESET} · Fluss ${FLUSS_VERSION} · Flink ${FLINK_LINE} · Paimon lake"
+  check_memory
+
+  local already_running=0
+  if [ -f "$SINC_HOME/docker-compose.yml" ] && [ "$(running_containers)" -gt 0 ]; then already_running=1; fi
+  if [ "$already_running" -eq 0 ]; then choose_ports; fi
+  choose_s3_secret
+
+  local up_lines; up_lines="$(log_lines "$SINC_HOME/logs/up.log")"
+  run_step "Preparing files" "$SINC_HOME/logs/up.log" prepare_files \
+    || die_jar "$SINC_HOME/logs/up.log" "$up_lines" "Could not prepare files. See $SINC_HOME/logs/up.log"
+  # A container mounts the jar file it found when it started, so running ones
+  # keep a changed copy until they start again.
+  if [ -f "$SINC_HOME/state/jar-replaced" ]; then
+    rm -f "$SINC_HOME/state/jar-replaced"
+    if [ "$already_running" -eq 1 ]; then
+      warn "Jars" "a jar had changed and was downloaded again. The running containers use it after: sinc stop, then sinc start"
+    fi
+  fi
+
+  if [ "$already_running" -eq 0 ]; then activity "sinc up: started Flink, Fluss, object storage and the web UI (sinc ${SINC_VERSION})"; fi
+  local missing total_images
+  missing="$(missing_images)"; total_images="$(printf '%s\n' $ALL_IMAGES | grep -c .)"
+  if [ "$quiet" = "1" ]; then
+    # The quiet way: one line with a timer, Docker's output goes to the log.
+    if [ "$missing" -gt 0 ]; then note "First run: downloading ${missing} images. This is the slow part, a few minutes."; fi
+    if ! run_step "Starting containers" "$SINC_HOME/logs/up.log" compose up -d --quiet-pull; then
+      bad "Containers" "Docker could not start them"
+      explain_failure
+      die "See $SINC_HOME/logs/up.log"
+    fi
+  else
+    # The default: let Docker show its own progress, so you can see it move.
+    if [ "$missing" -gt 0 ]; then
+      say ""
+      say "${BOLD}Downloading ${missing} of ${total_images} images.${RESET} Only needed once. This is the slow part:"
+      if ! compose pull; then
+        bad "Images" "Docker could not download them"
+        die "Check your internet connection, then run sinc up again. Images that are already here are not downloaded twice."
+      fi
+      ok "Images" "all ${total_images} downloaded"
+    else
+      ok "Images" "all ${total_images} already on this machine"
+    fi
+    say ""
+    if [ "$already_running" -eq 1 ] && [ "$SLOTS" != "$before_slots" ]; then
+      note "Flink's worker restarts with ${SLOTS} slots (it had ${before_slots}). Running jobs restart with it."
+    fi
+    if [ "$SLOTS" -gt 20 ]; then note "${SLOTS} slots let more jobs start. They do not add memory: every running job still needs its share."; fi
+    if [ "$already_running" -eq 1 ]; then say "${BOLD}Checking the ${EXPECTED_CONTAINERS} containers:${RESET}"; else say "${BOLD}Starting ${EXPECTED_CONTAINERS} containers:${RESET}"; fi
+    if ! compose up -d; then
+      bad "Containers" "Docker could not start them"
+      explain_failure
+      die "Docker's own message is just above."
+    fi
+    say ""
+  fi
+
+  STEP_DETAIL=containers_detail
+  if run_step "Waiting for Fluss" "$SINC_HOME/logs/up.log" wait_for 240 all_containers_running; then
+    ok "Object storage" "running"
+    ok "Apache Fluss" "running"
+  else
+    explain_failure
+    die "Some containers did not stay up."
+  fi
+
+  STEP_DETAIL=flink_detail
+  if run_step "Waiting for Flink" "$SINC_HOME/logs/up.log" wait_for 240 flink_ready; then
+    ok "Apache Flink" "running"
+  else
+    explain_failure
+    die "Flink did not answer on port ${FLINK_PORT}. See: sinc logs jobmanager"
+  fi
+
+  ensure_tiering
+
+  if curl -fs -o /dev/null --max-time 3 "http://localhost:${UI_PORT}/"; then
+    ok "Web UI" "http://localhost:${UI_PORT}"
+  else
+    warn "Web UI" "not answering yet on port ${UI_PORT}"
+  fi
+
+  if [ -n "$with_demo" ]; then cmd_demo "$with_demo" --quiet; fi
+
+  if active_demo >/dev/null; then
+    say "${YELLOW}${BOLD}Streamhouse is up.${RESET}"
+  else
+    say "${YELLOW}${BOLD}Streamhouse is up, but empty.${RESET}"
+    say ""
+    say "  ${YELLOW}${BOLD}!  No data yet. Load a demo:  sinc demo${RESET}"
+    say "     (or open the web UI and press Start on a demo)"
+  fi
+  print_next
+}
+
+cmd_demos() {
+  local name state per need up=0 mark
+  if [ -f "$SINC_HOME/docker-compose.yml" ] && flink_ready 2>/dev/null; then up=1; fi
+  per=1; if [ "$up" -eq 1 ]; then per="$(slots_per_job)"; fi
+  say "Demos. One runs at a time, to go easy on your laptop."
+  for name in $(demo_names); do
+    state="stopped"; if [ "$up" -eq 1 ]; then state="$(demo_status "$name" 2>/dev/null || echo stopped)"; fi
+    need=$(( $(demo_job_count "$name") * per ))
+    mark="          "; case "$state" in running) mark="RUNNING   " ;; restarting) mark="RESTARTING" ;; starting) mark="STARTING  " ;; partly) mark="PARTLY    " ;; esac
+    printf '  %s%-12s%s %s%s%s %2s slots  %s\n' "$BOLD" "$name" "$RESET" "$YELLOW" "$mark" "$RESET" "$need" "$(demo_var "$name" DEMO_BLURB)"
+  done
+  say ""
+  if [ "$up" -eq 1 ]; then read_capacity; say "  Flink has ${CAP_TOTAL} slots, ${CAP_FREE} are free. More: sinc up --slots <number>"; troubled_jobs; say ""; fi
+  say "  sinc demo <name>        start one (stops the one that is running)"
+  say "  sinc demo stop [name]   stop one, or all of them"
+  say "  sinc demo new <name>    make your own demo from a working copy"
+}
+
+cmd_demo_new() {
+  local name="${1:-}" title dir file
+  case "$name" in ''|*[!a-z0-9]*|[0-9]*) die "Give the demo a name of lower-case letters and digits, starting with a letter. For example: sinc demo new webshop" ;; esac
+  if [ "${#name}" -lt 2 ] || [ "${#name}" -gt 20 ]; then die "The name must be 2 to 20 characters long."; fi
+  if [ "$name" = "stop" ] || [ "$name" = "new" ]; then die "That name is taken by a command. Pick another."; fi
+  dir="$MY_DEMOS/$name"
+  if [ -d "$(share_dir)/demos/$name" ] || [ -d "$dir" ]; then die "A demo called $name already exists. See: sinc demos"; fi
+  title="$(printf '%s' "$name" | cut -c1 | tr '[:lower:]' '[:upper:]')$(printf '%s' "$name" | cut -c2-)"
+  mkdir -p "$dir"
+  for file in demo.sql.tmpl notebook.json demo.env peek.sql; do
+    sed -e "s/__NAME__/${name}/g" -e "s/__TITLE__/${title}/g" "$(share_dir)/demo-template/$file" > "$dir/$file"
+  done
+  write_agent_files "$name" "$dir"
+  if [ -f "$SINC_HOME/docker-compose.yml" ]; then prepare_files; fi
+  ok "Demo: $name" "created in $dir"
+  say ""
+  say "It works as it is: ten invented rows a second, one table, one summary, a notebook."
+  say "  ${BOLD}sinc demo $name${RESET}        start it"
+  say "  Edit the four files, then run ${BOLD}sinc up${RESET} to publish your changes to the workbench."
+  say "  To change it with an AI coding agent, open the agent in this folder:"
+  say "    cd \"$dir\""
+  say "  It finds the rules that keep a demo working on its own."
+}
+
+cmd_demo_stop() {
+  require_docker; require_files
+  local want="${1:-all}" name stopped=0
+  if [ "$want" != "all" ]; then demo_var "$want" DEMO_TITLE >/dev/null || die "Unknown demo: $want. See: sinc demos"; fi
+  for name in $(demo_names); do
+    if [ "$want" != "all" ] && [ "$want" != "$name" ]; then continue; fi
+    demo_active "$name" || continue
+    if run_step "Stopping $name" "$SINC_HOME/logs/demo.log" stop_demo "$name"; then
+      ok "Demo: $name" "stopped. Its tables and rows are kept."
+      activity "sinc demo stop $name: cancelled its Flink jobs, kept the tables"
+      stopped=$((stopped + 1))
+    else
+      bad "Demo: $name" "could not be stopped. See http://localhost:${FLINK_PORT}"
+    fi
+  done
+  if [ "$stopped" -eq 0 ]; then say "No demo was running."; fi
+}
+
+cmd_demo() {
+  local name="$DEFAULT_DEMO" quiet=0 keep=0 arg other
+  if [ "${1:-}" = "stop" ]; then shift; cmd_demo_stop "$@"; return; fi
+  if [ "${1:-}" = "new" ]; then shift; cmd_demo_new "$@"; return; fi
+  for arg in "$@"; do
+    case "$arg" in --quiet) quiet=1 ;; --keep) keep=1 ;; -*) die "Unknown option for demo: $arg" ;; *) name="$arg" ;; esac
+  done
+  demo_var "$name" DEMO_TITLE >/dev/null || die "Unknown demo: $name. See: sinc demos"
+  require_docker; require_files
+  flink_ready || die "The Streamhouse is not running. Run: sinc up"
+
+  # One demo at a time: every demo is a few Flink jobs, and a laptop has limits.
+  if [ "$keep" -eq 0 ]; then
+    for other in $(demo_names); do
+      [ "$other" = "$name" ] && continue
+      demo_active "$other" || continue
+      if run_step "Stopping $other" "$SINC_HOME/logs/demo.log" stop_demo "$other"; then
+        ok "Demo: $other" "stopped to make room (add --keep to leave it running)"
+        activity "sinc demo $name: stopped the $other demo first, to save resources"
+      else
+        warn "Demo: $other" "could not be stopped, continuing anyway"
+      fi
+    done
+  fi
+
+  local marker need; marker="$(demo_var "$name" DEMO_MARKER)"
+  if ! job_running "$marker"; then
+    need=$(( $(demo_job_count "$name") * $(slots_per_job) )); read_capacity
+    if [ "$CAP_TOTAL" -gt 0 ] && [ "$CAP_FREE" -lt "$need" ]; then
+      warn "Flink capacity" "the $name demo needs about ${need} slots and ${CAP_FREE} of ${CAP_TOTAL} are free. Some of its jobs will wait."
+      note "Free some with: sinc cleanup     Or start with more: sinc up --slots $((CAP_TOTAL - CAP_FREE + need))"
+    fi
+  fi
+  if job_running "$marker"; then
+    ok "Demo: $name" "already streaming"
+  elif STEP_DETAIL=jobs_detail && run_step "Loading demo" "$SINC_HOME/logs/demo.log" load_demo "$name"; then
+    ok "Demo: $name" "$(demo_var "$name" DEMO_TABLES) tables in Fluss"
+    ok "Demo pipelines" "streaming through Flink"
+  else
+    bad "Demo: $name" "did not start"
+    die "See $SINC_HOME/logs/demo.log"
+  fi
+  check_capacity || true
+  if [ "$quiet" -eq 0 ]; then
+    say "Data is streaming. The lake catches up every 30 seconds."
+    say "Next: ${BOLD}sinc ui${RESET} for the notebook, or ${BOLD}sinc peek${RESET}. Stop it with: ${BOLD}sinc demo stop${RESET}"
+  fi
+}
+
+cmd_peek() {
+  require_docker; require_files
+  local name; name="$(active_demo)" || die "No demo is loaded. Run: sinc demo"
+  note "Reading the $name demo table twice: lake only, then lake plus live stream."
+  note "Run it again in a few seconds. The second number moves first."
+  compose run --rm -T sql-client /opt/flink/bin/sql-client.sh \
+    -i /opt/sinc/sql/session.sql -f "/opt/sinc/sql/demos/$name.peek.sql" </dev/null
+}
+
+cmd_sql() {
+  require_docker; require_files
+  flink_ready || die "The Streamhouse is not running. Run: sinc up"
+  note "Flink SQL, already inside fluss_catalog. Leave with: quit;"
+  compose run --rm sql-client /opt/flink/bin/sql-client.sh -i /opt/sinc/sql/session.sql
+}
+
+# ---- bring your own data ----
+
+# Only a-z, 0-9 and _ survive, so a name can't carry SQL (or a line break) into a pipeline.
+sql_name() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_' '_' | sed -e 's/^\([0-9]\)/c_\1/' -e 's/__*/_/g' -e 's/^_//' -e 's/_$//'; }
+
+run_pipeline() {   # run_pipeline <file in $SINC_HOME/pipelines> <label>
+  local file="$1" label="$2"
+  mkdir -p "$SINC_HOME/sql/pipelines"
+  render "$SINC_HOME/pipelines/$file" "$SINC_HOME/sql/pipelines/$file"      # fills in the storage password
+  cp "$SINC_HOME/pipelines/$file" "$SINC_HOME/ui/pipelines/$file"
+  activity "sinc: $label" "pipelines/$file"
+  run_step "$label" "$SINC_HOME/logs/pipelines.log" run_sql_file "/opt/sinc/sql/pipelines/$file"
+}
+
+cmd_load() {
+  local file="" table="" key="" arg
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --table) table="${1:-}"; shift || true ;;
+      --key) key="${1:-}"; shift || true ;;
+      -*) die "Unknown option for load: $arg" ;;
+      *) file="$arg" ;;
+    esac
+  done
+  [ -n "$file" ] || die "Usage: sinc load <file.csv> [--table name] [--key column]"
+  # A line break or other control character in a file name has no business in
+  # a pipeline. sinc keeps the name out of the SQL anyway.
+  case "$file" in *[[:cntrl:]]*) die "That file name has a line break or another control character in it. Rename the file and try again." ;; esac
+  [ -f "$file" ] || die "No such file: $file"
+  require_docker; require_files
+  flink_ready || die "The Streamhouse is not running. Run: sinc up"
+
+  [ -n "$table" ] || table="$(basename "$file")"
+  table="$(sql_name "${table%.*}")"
+  [ -n "$table" ] || die "Could not make a table name from that file. Use --table."
+  [ -n "$key" ] && key="$(sql_name "$key")"
+
+  # Column names from the header row, types guessed from the first 500 rows.
+  local header columns_sql="" names="" n i=0 col type sample
+  header="$(head -n 1 "$file" | tr -d '\r"')"
+  n="$(printf '%s\n' "$header" | awk -F',' '{print NF}')"
+  sample="$(tail -n +2 "$file" | head -n 500 | tr -d '\r')"
+  [ -n "$sample" ] || die "$file has a header but no rows."
+  while [ "$i" -lt "$n" ]; do
+    i=$((i + 1))
+    col="$(sql_name "$(printf '%s\n' "$header" | cut -d',' -f"$i")")"
+    [ -n "$col" ] || col="column_$i"
+    type="$(printf '%s\n' "$sample" | awk -F',' -v c="$i" '
+      { v=$c; gsub(/^[ "]+|[ "]+$/, "", v); if (v == "") next; seen=1
+        if (v !~ /^-?[0-9]+$/) int_ok=1
+        if (v !~ /^-?[0-9]*\.?[0-9]+$/) num_ok=1 }
+      END { if (!seen) print "STRING"; else if (!int_ok) print "BIGINT"; else if (!num_ok) print "DOUBLE"; else print "STRING" }')"
+    if [ "$col" = "$key" ]; then type="$type NOT NULL"; fi
+    columns_sql="${columns_sql}${columns_sql:+,
+}    \`$col\` $type"
+    names="${names}${names:+, }$col"
+  done
+  if [ -n "$key" ]; then
+    printf '%s\n' ", $names," | grep -q ", $key," || die "There is no column named $key. Columns: $names"
+  fi
+
+  tail -n +2 "$file" | tr -d '\r' > "$SINC_HOME/data/$table.csv"
+  local pk=""; [ -n "$key" ] && pk=",
+    PRIMARY KEY (\`$key\`) NOT ENFORCED"
+  cat > "$SINC_HOME/pipelines/load_$table.sql" <<EOF
+-- SPDX-License-Identifier: Apache-2.0
+-- Written by "sinc load" from a CSV file, copied to data/$table.csv.
+CREATE TEMPORARY TABLE \`csv_$table\` (
+$(printf '%s' "$columns_sql" | sed 's/ NOT NULL//')
+) WITH (
+    'connector' = 'filesystem',
+    'path' = 'file:///opt/sinc/data/$table.csv',
+    'format' = 'csv',
+    'csv.ignore-parse-errors' = 'true'
+);
+
+$(sed -e '/result-mode/d' -e '/SPDX-License-Identifier/d' -e "s|${S3_SECRET}|@@S3_SECRET@@|g" "$SINC_HOME/sql/session.sql")
+
+CREATE TABLE IF NOT EXISTS \`$table\` (
+$columns_sql$pk
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+INSERT INTO \`$table\` SELECT * FROM \`default_catalog\`.\`default_database\`.\`csv_$table\`;
+EOF
+  if run_pipeline "load_$table.sql" "Loading $table"; then
+    ok "Table $table" "$n columns: $names"
+    say "The rows are on their way in. Query it in the web UI, or: sinc sql"
+    note "Types were guessed from the first rows. The SQL is in $SINC_HOME/pipelines/load_$table.sql"
+  else
+    bad "Table $table" "could not be loaded"
+    die "See $SINC_HOME/logs/pipelines.log"
+  fi
+}
+
+cmd_connect() {
+  local kind="${1:-}"; [ "$#" -gt 0 ] && shift
+  [ "$kind" = "kafka" ] || die "Usage: sinc connect kafka --brokers host:9092 --topic name [--table name]"
+  local brokers="" topic="" table="" arg
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --brokers) brokers="${1:-}"; shift || true ;;
+      --topic) topic="${1:-}"; shift || true ;;
+      --table) table="${1:-}"; shift || true ;;
+      *) die "Unknown option for connect kafka: $arg" ;;
+    esac
+  done
+  [ -n "$brokers" ] && [ -n "$topic" ] || die "Usage: sinc connect kafka --brokers host:9092 --topic name [--table name]"
+  case "$brokers$topic" in *"'"*) die "Quotes are not allowed in brokers or topic." ;; esac
+  case "$brokers$topic" in *[[:cntrl:]]*) die "Line breaks and other control characters are not allowed in brokers or topic." ;; esac
+  require_docker; require_files
+  flink_ready || die "The Streamhouse is not running. Run: sinc up"
+  table="$(sql_name "${table:-$topic}")"
+  cat > "$SINC_HOME/pipelines/kafka_$table.sql" <<EOF
+-- SPDX-License-Identifier: Apache-2.0
+-- Written by "sinc connect kafka". Each Kafka message becomes one row.
+CREATE TEMPORARY TABLE \`kafka_$table\` (
+    \`message\` STRING,
+    \`kafka_time\` TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL,
+    \`kafka_partition\` INT METADATA FROM 'partition' VIRTUAL,
+    \`kafka_offset\` BIGINT METADATA FROM 'offset' VIRTUAL
+) WITH (
+    'connector' = 'kafka',
+    'topic' = '$topic',
+    'properties.bootstrap.servers' = '$brokers',
+    'properties.group.id' = 'sinc-$table',
+    'properties.auto.offset.reset' = 'earliest',
+    'properties.enable.auto.commit' = 'true',
+    'scan.startup.mode' = 'group-offsets',
+    'format' = 'raw'
+);
+
+$(sed -e '/result-mode/d' -e '/SPDX-License-Identifier/d' -e "s|${S3_SECRET}|@@S3_SECRET@@|g" "$SINC_HOME/sql/session.sql")
+
+CREATE TABLE IF NOT EXISTS \`$table\` (
+    \`message\` STRING,
+    \`kafka_time\` TIMESTAMP_LTZ(3),
+    \`kafka_partition\` INT,
+    \`kafka_offset\` BIGINT
+) WITH (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.freshness' = '30s'
+);
+
+INSERT INTO \`$table\` SELECT * FROM \`default_catalog\`.\`default_database\`.\`kafka_$table\`;
+EOF
+  if run_pipeline "kafka_$table.sql" "Connecting $topic"; then
+    ok "Table $table" "reading topic $topic"
+    note "Kafka on this machine? Use host.docker.internal:9092 as the broker address, and make the broker"
+    note "advertise it too (advertised.listeners). No rows after a minute? Run: sinc doctor"
+    note "JSON messages: SELECT JSON_VALUE(message, '\$.field') FROM $table"
+  else
+    bad "Table $table" "could not be connected"
+    die "See $SINC_HOME/logs/pipelines.log"
+  fi
+}
+
+# ---- break it on purpose ----
+
+cmd_break() {
+  local target="${1:-flink}"
+  [ "$target" = "flink" ] || die "Usage: sinc break flink"
+  require_docker; require_files
+  local before; before="$(running_job_count)"
+  [ "$before" -gt 0 ] || die "Nothing is running to break. Run: sinc up --demo"
+  say "Killing the Flink worker. ${before} jobs are running on it."
+  activity "sinc break flink: killed the Flink worker on purpose"
+  compose kill taskmanager >>"$SINC_HOME/logs/break.log" 2>&1 || die "Could not kill it. See $SINC_HOME/logs/break.log"
+  bad "Flink worker" "killed"
+  sleep 6
+  note "Jobs right now: $(running_job_count) running. Open the Pipeline view to watch."
+  compose up -d taskmanager >>"$SINC_HOME/logs/break.log" 2>&1 || die "Could not restart it. See $SINC_HOME/logs/break.log"
+  ok "Flink worker" "started again"
+  local want="$before"
+  recovered() { [ "$(running_job_count)" -ge "$want" ]; }
+  if run_step "Recovering" "$SINC_HOME/logs/break.log" wait_for 180 recovered; then
+    activity "sinc break flink: all ${before} jobs recovered on their own"
+    ok "Flink jobs" "all ${before} running again"
+    say "Nobody restarted the pipelines by hand. Tables with a key end up correct, because replayed rows overwrite themselves."
+  else
+    warn "Flink jobs" "$(running_job_count) of ${before} running. Check: sinc doctor"
+  fi
+}
+
+# ---- share your setup ----
+
+cmd_share() {
+  require_files
+  local out="${1:-sinc-share-$(date +%Y%m%d-%H%M%S).tar.gz}" parts=""
+  [ -n "$(ls -A "$SINC_HOME/pipelines" 2>/dev/null)" ] && parts="$parts pipelines"
+  [ -n "$(ls -A "$SINC_HOME/data" 2>/dev/null)" ] && parts="$parts data"
+  [ -n "$parts" ] || die "Nothing to share yet. Load something first: sinc load <file.csv>"
+  # COPYFILE_DISABLE: macOS tar would add a ._ file of extended attributes for
+  # each file. GNU tar ignores the variable.
+  # shellcheck disable=SC2086
+  COPYFILE_DISABLE=1 tar -czf "$out" -C "$SINC_HOME" $parts
+  ok "Bundle" "$out"
+  say "Someone with sinc can run: sinc import $(basename "$out")"
+}
+
+cmd_import() {
+  local bundle="" yes=0 force=0 arg entry file stage odd rel state replaced="" runs=0 answer
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --yes|-y) yes=1 ;;
+      --force) force=1 ;;
+      -*) die "Unknown option for import: $arg" ;;
+      *) bundle="$arg" ;;
+    esac
+  done
+  [ -f "$bundle" ] || die "Usage: sinc import <bundle.tar.gz> [--yes] [--force]"
+  require_docker; require_files
+  flink_ready || die "The Streamhouse is not running. Run: sinc up"
+  local cntrl="Refusing this bundle: a file name in it has a line break or another control character."
+  while IFS= read -r entry; do
+    case "$entry" in
+      *[[:cntrl:]]*) die "$cntrl" ;;      # never print such a name
+      /*|*..*) die "Refusing this bundle: unsafe path $entry" ;;
+      # Pipelines sit right in pipelines/, where sinc shows and runs them.
+      pipelines/*/*) die "Refusing this bundle: $entry is in a folder inside pipelines/. sinc runs only the .sql files right in pipelines/." ;;
+      pipelines|pipelines/*|data|data/*) ;;
+      *) die "Refusing this bundle: unexpected entry $entry" ;;
+    esac
+  done < <(tar -tzf "$bundle")
+  # A bundle may hold only plain files and folders: a link could point anywhere
+  # on this machine. Checked before unpacking: the first letter of each line of
+  # "tar -tv" is the type, the same in GNU tar and bsdtar.
+  local types
+  types="$(tar -tvzf "$bundle" | cut -c1 | sort -u | tr -d '\n')" || die "Could not read $bundle"
+  case "$types" in
+    *[!-d]*) die "Refusing this bundle: it holds a link or another special file. A bundle holds only plain files and folders." ;;
+  esac
+  # Unpack into a staging folder first, removed however this command ends.
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/sinc-import.XXXXXX")"     # macOS's plain mktemp -d ignores TMPDIR
+  IMPORT_STAGE="$stage"
+  trap 'rm -rf "${IMPORT_STAGE:-}"' EXIT
+  tar -xzf "$bundle" -C "$stage" || die "Could not unpack $bundle"
+  odd="$(find "$stage" ! -type f ! -type d | head -n 1)"
+  if [ -n "$odd" ]; then die "Refusing this bundle: ${odd#"$stage"/} is not a plain file"; fi
+  if [ -n "$(find "$stage" -name '*[[:cntrl:]]*' | head -n 1)" ]; then die "$cntrl"; fi
+
+  # Show what the bundle holds, and which of your files it would replace.
+  # sinc writes only into real folders: a link or a file on the way to a target,
+  # or a folder where a file goes, stops the import.
+  say "${BOLD}This bundle holds:${RESET}"
+  local dir part
+  while IFS= read -r file; do
+    rel="${file#"$stage"/}"
+    dir="$SINC_HOME"; part="${rel%/*}/"
+    while [ -n "$part" ]; do
+      dir="$dir/${part%%/*}"; part="${part#*/}"
+      if [ -L "$dir" ]; then die "Nothing was imported: ${dir#"$SINC_HOME"/} in $SINC_HOME is a link. sinc import writes only into real folders."; fi
+      if [ -e "$dir" ] && [ ! -d "$dir" ]; then die "Nothing was imported: ${dir#"$SINC_HOME"/} in $SINC_HOME is a file, and the bundle needs a folder there."; fi
+    done
+    if [ -d "$SINC_HOME/$rel" ] && [ ! -L "$SINC_HOME/$rel" ]; then die "Nothing was imported: $rel in $SINC_HOME is a folder, and the bundle has a file there."; fi
+    if [ ! -e "$SINC_HOME/$rel" ] && [ ! -L "$SINC_HOME/$rel" ]; then state="new"
+    elif [ -f "$SINC_HOME/$rel" ] && [ ! -L "$SINC_HOME/$rel" ] && cmp -s "$file" "$SINC_HOME/$rel"; then state="same as yours"
+    else state="replaces yours"; replaced=1; fi
+    printf '  %-44s %s\n' "$rel" "$state"
+  done < <(find "$stage" -type f | LC_ALL=C sort)
+  if [ -n "$replaced" ] && [ "$force" -eq 0 ]; then
+    rm -rf "$stage"
+    die "Nothing was imported: this bundle would replace files of yours (marked above). To replace them, run: sinc import --force $bundle"
+  fi
+
+  # Show every pipeline's SQL before it runs. Control characters are shown as ?,
+  # so the SQL can't hide lines from you with terminal tricks.
+  for file in "$stage"/pipelines/*.sql; do
+    [ -f "$file" ] || continue
+    runs=$((runs + 1))
+    say ""
+    say "${BOLD}--- pipelines/$(basename "$file"): sinc runs this SQL in your Streamhouse ---${RESET}"
+    LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$file"
+    say ""
+  done
+  if [ "$yes" -eq 0 ]; then
+    if [ ! -t 0 ]; then
+      rm -rf "$stage"
+      die "Nothing was imported. Read the SQL above, then import without being asked: sinc import --yes $bundle"
+    fi
+    printf 'Import these files and run %s pipeline(s) from this bundle? Only say yes if you trust who made it. [y/N] ' "$runs"
+    answer=""; read -r answer || true
+    case "$answer" in y|Y|yes|YES) ;; *) rm -rf "$stage"; say "Nothing was imported."; return 0 ;; esac
+  fi
+
+  # Copy file by file. A link where a file goes is replaced, not followed.
+  while IFS= read -r file; do
+    rel="${file#"$stage"/}"
+    mkdir -p "$(dirname "$SINC_HOME/$rel")"
+    rm -f "$SINC_HOME/$rel"
+    cp "$file" "$SINC_HOME/$rel" || { rm -rf "$stage"; die "Could not copy $rel into $SINC_HOME"; }
+  done < <(find "$stage" -type f)
+  activity "sinc import: imported $(basename "$bundle")"
+  # Start only the pipelines this bundle brought, not every one already here.
+  for file in "$stage"/pipelines/*.sql; do
+    [ -f "$file" ] || continue
+    if run_pipeline "$(basename "$file")" "Starting $(basename "$file" .sql)"; then ok "$(basename "$file" .sql)" "started"
+    else bad "$(basename "$file" .sql)" "failed. See $SINC_HOME/logs/pipelines.log"; fi
+  done
+  rm -rf "$stage"
+}
+
+# ---- health and housekeeping ----
+
+cmd_doctor() {
+  require_docker; require_files
+  local problems=0 empty=0 running tm jobs n_running n_failed gb demo
+
+  if gb="$(docker_memory_gb)"; then
+    if [ "$gb" -ge "$MIN_MEMORY_GB" ]; then ok "Docker memory" "${gb} GB"
+    else warn "Docker memory" "${gb} GB. ${MIN_MEMORY_GB} GB or more is safer."; fi
+  fi
+
+  running="$(running_containers)"
+  if [ "$running" -ge "$EXPECTED_CONTAINERS" ]; then
+    ok "Containers" "${running} of ${EXPECTED_CONTAINERS} running"
+  else
+    bad "Containers" "${running} of ${EXPECTED_CONTAINERS} running"
+    explain_failure
+    problems=$((problems + 1))
+  fi
+
+  if curl -s -o /dev/null --max-time 3 "http://localhost:${S3_PORT}"; then ok "Object storage" "answering on port ${S3_PORT}"
+  else bad "Object storage" "not answering on port ${S3_PORT}"; problems=$((problems + 1)); fi
+
+  tm="$(taskmanagers)"
+  if [ -n "$tm" ] && [ "$tm" -ge 1 ]; then ok "Apache Flink" "${tm} task manager(s)"
+  else bad "Apache Flink" "not answering on port ${FLINK_PORT}"; problems=$((problems + 1)); fi
+
+  if curl -fs -o /dev/null --max-time 3 "http://localhost:${UI_PORT}/api/flink/overview"; then ok "Web UI" "http://localhost:${UI_PORT}"
+  else bad "Web UI" "not answering on port ${UI_PORT}"; problems=$((problems + 1)); fi
+
+  if curl -fs -o /dev/null --max-time 5 -H "X-Sinc: 1" "http://localhost:${UI_PORT}/api/sql/v1/info"; then ok "SQL editor" "gateway answering"
+  else bad "SQL editor" "gateway not answering. Try: sinc logs sql-gateway"; problems=$((problems + 1)); fi
+
+  if curl -fs -o /dev/null --max-time 3 "http://localhost:${AGENT_PORT}/health"; then ok "Agent endpoint" "http://localhost:${AGENT_PORT}/mcp"
+  else bad "Agent endpoint" "not answering on port ${AGENT_PORT}. Try: sinc logs agent"; problems=$((problems + 1)); fi
+
+  jobs="$(flink_jobs)"
+  if printf '%s\n' "$jobs" | grep -i 'tiering' | grep -q '"state":"RUNNING"'; then
+    ok "Tiering to lake" "running"
+  else
+    bad "Tiering to lake" "not running. Fix: sinc up"; problems=$((problems + 1))
+  fi
+
+  n_running="$(printf '%s\n' "$jobs" | grep -c '"state":"RUNNING"' || true)"
+  n_failed="$(printf '%s\n' "$jobs" | grep -c -E '"state":"(FAILED|FAILING|RESTARTING)"' || true)"
+  if [ "$n_failed" -eq 0 ]; then ok "Flink jobs" "${n_running} running, 0 failing"
+  else bad "Flink jobs" "${n_running} running, ${n_failed} failing. See http://localhost:${FLINK_PORT}"; problems=$((problems + 1)); fi
+
+  troubled_jobs
+  check_capacity || problems=$((problems + 1))
+
+  if demo="$(active_demo)"; then ok "Demo data" "$demo, streaming"
+  else warn "Demo data" "NOT LOADED. Run: sinc demo"; empty=1; fi
+
+  if [ "$problems" -eq 0 ] && [ "$empty" -eq 1 ]; then
+    say "${YELLOW}${BOLD}Healthy, but empty. Load a demo with: sinc demo${RESET}"
+  elif [ "$problems" -eq 0 ]; then
+    say "${YELLOW}${BOLD}Nothing on fire.${RESET}"
+  else
+    say "${RED}${BOLD}${problems} thing(s) to fix.${RESET}"
+    return 1
+  fi
+}
+
+cmd_ui() {
+  require_docker; require_files
+  local url="http://localhost:${UI_PORT}"
+  curl -fs -o /dev/null --max-time 3 "$url/" || die "The web UI is not answering. Run: sinc up"
+  say "Web UI: $url"
+  open_in_browser "$url" || note "Open that address in your browser."
+}
+
+cmd_urls() {
+  say "Web UI             http://localhost:${UI_PORT}"
+  say "Agent endpoint     http://localhost:${AGENT_PORT}/mcp"
+  say "Flink dashboard    http://localhost:${FLINK_PORT}"
+  say "Storage console    http://localhost:${S3_CONSOLE_PORT}  (${S3_KEY} / ${S3_SECRET})"
+  say "Files and logs     ${SINC_HOME}"
+}
+
+# ---- cleanup: keep the jobs that belong, stop the rest ----
+#
+# What belongs: one tiering job, the jobs of one demo, and pipelines you made
+# yourself. What goes: jobs of other demos, doubles, and live queries that
+# were left running.
+
+cmd_cleanup() {
+  local keep="" yes=0 dry=0 arg
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --keep) keep="${1:-}"; shift || true ;;
+      --yes|-y) yes=1 ;;
+      --dry-run) dry=1 ;;
+      *) die "Usage: sinc cleanup [--keep demo] [--dry-run] [--yes]" ;;
+    esac
+  done
+  require_docker; require_files
+  flink_ready || die "The Streamhouse is not running. Run: sinc up"
+  if [ -n "$keep" ]; then demo_var "$keep" DEMO_TITLE >/dev/null || die "Unknown demo: $keep. See: sinc demos"; fi
+
+  local table name marker prefix started best=-1
+  table="$(active_jobs_table)"
+  if [ -z "$table" ]; then say "Nothing is running, so there is nothing to clean up."; return 0; fi
+
+  # Which demo stays: the one you name, otherwise the one that was started last.
+  if [ -z "$keep" ]; then
+    for name in $(demo_names); do
+      marker="$(demo_var "$name" DEMO_MARKER)"
+      started="$(printf '%s\n' "$table" | awk -F'|' -v m="$marker" '$4 == m && $3 == "RUNNING" { s = $1 } END { if (s != "") print s }')"
+      if [ -n "$started" ] && [ "$started" -gt "$best" ]; then best="$started"; keep="$name"; fi
+    done
+  fi
+  if [ -z "$keep" ]; then
+    for name in $(demo_names); do
+      prefix="$(demo_var "$name" DEMO_PREFIX)"
+      started="$(printf '%s\n' "$table" | awk -F'|' -v p="$prefix" 'index($4, p) == 1 { s = $1 } END { if (s != "") print s }')"
+      if [ -n "$started" ] && [ "$started" -gt "$best" ]; then best="$started"; keep="$name"; fi
+    done
+  fi
+
+  local start jid state jname demo seen="" stop_list="" keep_n=0 stop_n=0 reason tiering_kept=0
+  while IFS='|' read -r start jid state jname; do
+    [ -n "$jid" ] || continue
+    reason=""
+    if printf '%s' "$jname" | grep -qi 'tiering'; then
+      if [ "$tiering_kept" -eq 1 ]; then reason="a second copy of the tiering job"; else tiering_kept=1; fi
+    elif [ "${jname#sinc-}" != "$jname" ]; then
+      demo="${jname#sinc-}"; demo="${demo%%-*}"
+      if [ "$demo" != "$keep" ]; then reason="belongs to the $demo demo, and you keep ${keep:-none}"
+      elif printf '%s\n' "$seen" | grep -qxF -- "$jname"; then reason="a second copy of the same job"; fi
+    elif [ "${jname#collect}" != "$jname" ]; then
+      reason="a query that was left running"
+    elif printf '%s\n' "$seen" | grep -qxF -- "$jname"; then
+      reason="a second copy of the same job"
+    fi
+    seen="${seen}
+${jname}"
+    if [ -n "$reason" ]; then
+      stop_n=$((stop_n + 1)); stop_list="${stop_list}${jid}|${jname}|${reason}
+"
+    else
+      keep_n=$((keep_n + 1))
+    fi
+  done <<EOF
+$table
+EOF
+
+  read_capacity
+  say "Flink has ${CAP_TOTAL} slots. ${CAP_ACTIVE} jobs want one, ${CAP_WAITING} of them are waiting."
+  if [ "$stop_n" -eq 0 ]; then
+    say "Nothing to clean up: all ${keep_n} jobs belong (the tiering job${keep:+, the $keep demo} and your own pipelines)."
+    if [ "$CAP_WAITING" -gt 0 ]; then say "Still short of slots? Stop the demo with: sinc demo stop"; fi
+    return 0
+  fi
+  say ""
+  say "${BOLD}Would stop ${stop_n}, keep ${keep_n}${RESET}${keep:+ (keeping the $keep demo)}:"
+  printf '%s' "$stop_list" | while IFS='|' read -r jid jname reason; do
+    [ -n "$jid" ] && printf '  %s✗%s %-44s %s\n' "$RED" "$RESET" "$jname" "$reason"
+  done
+  if [ "$dry" -eq 1 ]; then say ""; say "Nothing was stopped (--dry-run)."; return 0; fi
+  if [ "$yes" -eq 0 ]; then
+    printf '\nStop these %s jobs? Their tables and rows are kept. [y/N] ' "$stop_n"
+    read -r arg || true
+    case "$arg" in y|Y|yes|YES) ;; *) say "Nothing was stopped."; return 0 ;; esac
+  fi
+  local failed=0
+  while IFS='|' read -r jid jname reason; do
+    [ -n "$jid" ] || continue
+    curl -fsS -o /dev/null --max-time 10 -X PATCH "http://localhost:${FLINK_PORT}/jobs/${jid}?mode=cancel" || failed=$((failed + 1))
+  done <<EOF
+$stop_list
+EOF
+  activity "sinc cleanup: stopped ${stop_n} jobs that did not belong, kept ${keep_n}"
+  sleep 3
+  if [ "$failed" -gt 0 ]; then warn "Cleanup" "${failed} jobs could not be stopped. See http://localhost:${FLINK_PORT}"; fi
+  ok "Cleanup" "stopped $((stop_n - failed)) jobs, kept ${keep_n}"
+  check_capacity || true
+}
+
+cmd_agent() {
+  local url="http://localhost:${AGENT_PORT}/mcp"
+  say "${BOLD}Agent endpoint${RESET}  $url"
+  say ""
+  say "It speaks the Model Context Protocol (MCP), so an AI agent can read the current"
+  say "state of your Streamhouse: list tables, describe them, look rows up, run SELECTs."
+  say "It is read-only and reachable only from this machine."
+  say ""
+  say "${BOLD}Claude Code${RESET}"
+  say "  claude mcp add --transport http sinc $url"
+  say ""
+  say "${BOLD}Any other MCP client${RESET}"
+  say "  Add a server of type \"http\" (also called streamable HTTP) with the address above."
+  say ""
+  say "Then ask it something like: \"What is running in my Streamhouse, and which nation has the most revenue right now?\""
+  if [ -f "$SINC_HOME/docker-compose.yml" ] && curl -fs -o /dev/null --max-time 3 "http://localhost:${AGENT_PORT}/health"; then
+    say ""; ok "Agent endpoint" "answering"
+  else
+    say ""; warn "Agent endpoint" "not answering right now. Start the Streamhouse with: sinc up"
+  fi
+}
+
+cmd_open() { open_in_browser "http://localhost:${FLINK_PORT}" || say "http://localhost:${FLINK_PORT}"; }
+
+cmd_logs() { require_docker; require_files; compose logs --tail 200 -f "$@"; }
+
+cmd_down() {
+  require_docker; require_files
+  run_step "Stopping" "$SINC_HOME/logs/down.log" compose down -v --remove-orphans \
+    || die "Could not stop cleanly. See $SINC_HOME/logs/down.log"
+  rm -f "$CONFIG" "$SINC_HOME/state/active" "$SINC_HOME/ui/activity.jsonl"
+  say "Gone, including the data inside the Streamhouse. Your files in $SINC_HOME/pipelines and data are kept."
+}
+
+cmd_stop() {
+  require_docker; require_files
+  local name jobs
+  jobs="$(flink_jobs)"; : > "$SINC_HOME/state/active"
+  for name in $(demo_names); do
+    if printf '%s\n' "$jobs" | grep -- "$(demo_var "$name" DEMO_MARKER)" | grep -q '"state":"RUNNING"'; then
+      printf '%s\n' "$name" >> "$SINC_HOME/state/active"
+    fi
+  done
+  run_step "Pausing" "$SINC_HOME/logs/stop.log" compose stop || die "Could not pause. See $SINC_HOME/logs/stop.log"
+  activity "sinc stop: paused the Streamhouse"
+  say "Paused. Your tables and files are kept. Continue with: sinc start"
+}
+
+cmd_start() {
+  require_docker; require_files
+  [ -f "$SINC_HOME/state/active" ] || die "Nothing is paused. Start a fresh Streamhouse with: sinc up"
+  say "${BOLD}sinc ${SINC_VERSION}${RESET} · continuing where you paused"
+  check_memory
+  # The containers load these jars, so check them again before they start.
+  local start_lines; start_lines="$(log_lines "$SINC_HOME/logs/start.log")"
+  JAR_RETRY="sinc start"
+  run_step "Checking jars" "$SINC_HOME/logs/start.log" fetch_jars \
+    || die_jar "$SINC_HOME/logs/start.log" "$start_lines" \
+         "A jar sinc needs is missing or changed, and could not be downloaded again. See $SINC_HOME/logs/start.log"
+  rm -f "$SINC_HOME/state/jar-replaced"      # the containers start next, so they mount the new file
+  run_step "Starting containers" "$SINC_HOME/logs/start.log" compose start \
+    || { explain_failure; die "Could not start. See $SINC_HOME/logs/start.log"; }
+  if run_step "Waiting for Fluss" "$SINC_HOME/logs/start.log" wait_for 240 all_containers_running; then ok "Apache Fluss" "running, tables kept"
+  else explain_failure; die "Some containers did not come back."; fi
+  if run_step "Waiting for Flink" "$SINC_HOME/logs/start.log" wait_for 240 flink_ready; then ok "Apache Flink" "running"
+  else explain_failure; die "Flink did not come back. See: sinc logs jobmanager"; fi
+  activity "sinc start: continued after a pause"
+  ensure_tiering
+
+  # Flink forgets its jobs while paused, so the pipelines are started again.
+  # Tables keep their rows; rows with a key simply overwrite themselves.
+  local name file
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if run_step "Restarting $name" "$SINC_HOME/logs/demo.log" load_demo "$name"; then ok "Demo: $name" "streaming again"
+    else warn "Demo: $name" "did not restart. Try: sinc demo $name"; fi
+  done < "$SINC_HOME/state/active"
+  for file in "$SINC_HOME"/pipelines/kafka_*.sql; do
+    [ -f "$file" ] || continue
+    if run_pipeline "$(basename "$file")" "Reconnecting $(basename "$file" .sql)"; then ok "$(basename "$file" .sql)" "reading again"
+    else warn "$(basename "$file" .sql)" "did not reconnect. See $SINC_HOME/logs/pipelines.log"; fi
+  done
+  rm -f "$SINC_HOME/state/active"
+  say "${YELLOW}${BOLD}Streamhouse is back.${RESET}"
+  note "Pipelines you created in the web UI are not restarted. Their tables and rows are still there."
+  print_next
+}
+
+cmd_update() {
+  command -v curl >/dev/null 2>&1 || die "curl is required."
+  say "Fetching the latest sinc from ${SINC_INSTALL_URL}"
+  curl -fsSL "$SINC_INSTALL_URL" | SINC_NO_START=1 sh || die "Update failed. Your current version is untouched."
+  note "A running Streamhouse keeps running the old setup until: sinc down && sinc up"
+}
+
+cmd_uninstall() {
+  local answer="" self
+  if [ "${1:-}" != "--yes" ]; then
+    printf 'Remove sinc, its Streamhouse and everything in %s? [y/N] ' "$SINC_HOME"
+    read -r answer || true
+    case "$answer" in y|Y|yes|YES) ;; *) say "Nothing removed."; return 0 ;; esac
+  fi
+  if [ -f "$SINC_HOME/docker-compose.yml" ] && command -v docker >/dev/null 2>&1; then
+    compose down -v --remove-orphans >/dev/null 2>&1 || true
+  fi
+  rm -rf "$SINC_HOME"
+  self="$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")"
+  if [ ! -d "$(dirname "$self")/share/demos" ]; then rm -f "$self" 2>/dev/null || note "Remove $self yourself (no permission)."; fi
+  say "sinc is removed. The Docker images are still cached. Clear them with: docker image prune -a"
+}
+
+cmd_completion() {
+  cat <<'EOF'
+# sinc shell completion. bash: eval "$(sinc completion)"
+# zsh: autoload -U +X bashcompinit && bashcompinit && eval "$(sinc completion)"
+_sinc() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
+  case "$prev" in
+    demo) COMPREPLY=($(compgen -W "orders clickstream iot fraud logistics cdc ml mlmachines mlshop mlparcels stop" -- "$cur")); return ;;
+    stop) COMPREPLY=($(compgen -W "orders clickstream iot fraud logistics cdc ml mlmachines mlshop mlparcels" -- "$cur")); return ;;
+    load|import) COMPREPLY=($(compgen -f -- "$cur")); return ;;
+    logs) COMPREPLY=($(compgen -W "jobmanager taskmanager coordinator-server tablet-server sql-gateway agent ui rustfs zookeeper" -- "$cur")); return ;;
+    connect) COMPREPLY=($(compgen -W "kafka" -- "$cur")); return ;;
+    "break") COMPREPLY=($(compgen -W "flink" -- "$cur")); return ;;
+  esac
+  COMPREPLY=($(compgen -W "up stop start down demo demos peek sql agent cleanup load connect break share import doctor ui open urls logs update uninstall completion version help" -- "$cur"))
+}
+complete -F _sinc sinc
+EOF
+}
+
+cmd_help() {
+  cat <<EOF
+${BOLD}sinc ${SINC_VERSION}${RESET}: the open Streamhouse on your laptop
+
+Usage: sinc <command>
+
+${BOLD}Run it${RESET}
+  up [--demo[=name]]   Start Flink, Fluss and a Paimon lake, with tiering on
+                       (shows Docker's progress; --quiet for one line with a timer)
+                       --slots N gives Flink N task slots (default 10), and is remembered
+  stop, start          Pause the Streamhouse and continue later (experimental)
+  down                 Stop everything and delete the Streamhouse's data
+  doctor               Check that every part is healthy
+  cleanup              Stop jobs that do not belong: other demos, doubles, forgotten queries
+  ui                   Open the workbench: demos, notebooks, SQL, pipeline
+
+${BOLD}Explore${RESET}
+  demo [name]          Start a demo (default: orders). Stops the one running.
+  demo stop [name]     Stop a demo, or all of them. Tables are kept.
+  demo new <name>      Make your own demo from a working copy
+  demos                List the demos: which one runs, how it is doing, the slots each needs
+  peek                 Read the demo table from the lake and from lake plus live
+  sql                  Open a Flink SQL shell inside the Fluss catalog
+  agent                How to connect an AI agent to your Streamhouse (MCP)
+  break flink          Kill the Flink worker and watch the pipelines recover
+
+${BOLD}Your own data${RESET} (experimental)
+  load <file.csv>      Turn a CSV file into a table  [--table name] [--key column]
+  connect kafka        Read a Kafka topic into a table  --brokers h:9092 --topic t
+  share [file]         Bundle your pipelines and data for a colleague
+  import <bundle>      Show a shared bundle's SQL, then run it if you say yes  [--yes] [--force]
+
+${BOLD}Housekeeping${RESET}
+  urls                 Show the local web addresses
+  open                 Open the Flink dashboard
+  logs [service]       Follow container logs
+  update               Install the latest sinc
+  uninstall            Remove sinc and everything it created
+  completion           Print shell completion
+  version              Show the versions sinc installs
+
+Files live in ${SINC_HOME} (override with SINC_HOME). License: Apache-2.0.
+EOF
+}
+
+cmd_version() {
+  say "sinc             ${SINC_VERSION}"
+  say "Apache Fluss     ${FLUSS_VERSION}"
+  say "Apache Flink     ${FLINK_LINE}"
+  say "Apache Paimon    ${PAIMON_S3_VERSION} (S3 plugin)"
+  say "Kafka connector  ${KAFKA_CONNECTOR_VERSION}"
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ "$#" -gt 0 ] && shift
+  case "$cmd" in
+    up)         cmd_up "$@" ;;
+    demo)       cmd_demo "$@" ;;
+    demos)      cmd_demos ;;
+    peek)       cmd_peek ;;
+    sql)        cmd_sql ;;
+    load)       cmd_load "$@" ;;
+    connect)    cmd_connect "$@" ;;
+    "break")    cmd_break "$@" ;;
+    share)      cmd_share "$@" ;;
+    import)     cmd_import "$@" ;;
+    doctor|status) cmd_doctor ;;
+    ui)         cmd_ui ;;
+    urls)       cmd_urls ;;
+    agent)      cmd_agent ;;
+    cleanup)    cmd_cleanup "$@" ;;
+    open)       cmd_open ;;
+    logs)       cmd_logs "$@" ;;
+    stop)       cmd_stop ;;
+    start)      cmd_start ;;
+    down)       cmd_down ;;
+    update)     cmd_update ;;
+    uninstall)  cmd_uninstall "$@" ;;
+    completion) cmd_completion ;;
+    version|--version|-v) cmd_version ;;
+    help|--help|-h) cmd_help ;;
+    *) die "Unknown command: $cmd. Try: sinc help" ;;
+  esac
+}
+
+main "$@"
+exit $?

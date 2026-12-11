@@ -1,0 +1,179 @@
+{
+  "id": "clickstream",
+  "title": "Clickstream",
+  "blurb": "Page views from a web shop, plus live traffic by page",
+  "demo": "clickstream",
+  "prefix": "sinc-clickstream-",
+  "marker": "sinc-clickstream-main",
+  "tables": [
+    "page_views",
+    "views_by_page"
+  ],
+  "lake": [
+    "page_views",
+    "views_by_page"
+  ],
+  "main": "page_views",
+  "jobs": {
+    "sinc-clickstream-main": {
+      "verb": "load",
+      "reads": [
+        "source_click"
+      ],
+      "lookups": [],
+      "writes": [
+        "page_views"
+      ],
+      "gen": [
+        "source_click"
+      ]
+    },
+    "sinc-clickstream-summary": {
+      "verb": "aggregate",
+      "reads": [
+        "page_views"
+      ],
+      "lookups": [],
+      "writes": [
+        "views_by_page"
+      ],
+      "gen": []
+    }
+  },
+  "cells": [
+    {
+      "type": "note",
+      "title": "What this demo shows",
+      "text": "Visitors click through a web shop. Every page view lands in a table, and Flink keeps traffic per page current. Work through the cells from top to bottom: each one runs a real query."
+    },
+    {
+      "type": "note",
+      "stage": "capture",
+      "title": "Where changes come in",
+      "text": "Page views enter the Streamhouse here. In this sandbox a generator invents them. In a real system these are events sent by the website or the app."
+    },
+    {
+      "type": "note",
+      "title": "Watch rows arrive",
+      "text": "This is an ordinary table, and you are about to read it live. Rows show up as Flink writes them. No topic to subscribe to, no consumer to write. Press Stop when you have seen enough."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT event_id, user_id, page, device, country\nFROM page_views",
+      "mode": "streaming"
+    },
+    {
+      "type": "note",
+      "stage": "transport",
+      "title": "One table, live and in the lake",
+      "text": "Fluss carries every change the moment it happens and keeps it as a table. Fresh rows sit in the live part. Older rows move into open lake files on object storage. Both read as one table."
+    },
+    {
+      "type": "note",
+      "title": "Ask only the lake",
+      "text": "Same table, with $lake added. Now you only get rows that were already tiered into Apache Paimon files on object storage. Any engine that reads Paimon can read these files without Fluss."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS views_in_lake\nFROM page_views$lake",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Ask the whole table",
+      "text": "Drop $lake and count again. The number is higher, because Fluss adds the rows that are still only in the live part. Lake files plus live rows, read as one table: that is the Streamhouse."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT COUNT(*) AS views_total\nFROM page_views",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "transform",
+      "title": "Answers that keep themselves current",
+      "text": "Flink works on every row as it arrives: joining, enriching, summing up. The results are tables too, and they are never stale."
+    },
+    {
+      "type": "note",
+      "title": "A summary that keeps itself current",
+      "text": "Flink keeps this traffic table up to date with every click. Run it twice a few seconds apart. The numbers move, and nobody scheduled a refresh."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT page, view_count, visitor_count\nFROM views_by_page\nORDER BY view_count DESC",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "govern",
+      "title": "Know what you have",
+      "text": "One catalog lists every table with its columns and its key. The Pipeline page shows where each table comes from, and the lake keeps a record of every commit."
+    },
+    {
+      "type": "note",
+      "title": "What is in this table",
+      "text": "The catalog knows the columns, their types and the key. Anything that reads the table, a person or an agent, starts here."
+    },
+    {
+      "type": "sql",
+      "sql": "DESCRIBE views_by_page",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "See the lake commit",
+      "text": "Every commit to the lake is a snapshot. A new one lands about every 30 seconds, which is how fresh the lake part is. The live part covers the gap."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT snapshot_id, total_record_count\nFROM page_views$lake$snapshots",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "stage": "serve",
+      "title": "Hand the current state to whoever needs it",
+      "text": "Applications ask for one row by its key. Analysts read the lake files with any engine that understands them. AI agents connect through the Agents page and ask in their own words."
+    },
+    {
+      "type": "note",
+      "title": "Find one row by its key",
+      "text": "Tables with a primary key answer point lookups directly, the way a database would. Your shop could read this row on every page load."
+    },
+    {
+      "type": "sql",
+      "sql": "SELECT *\nFROM views_by_page\nWHERE page = 'checkout'",
+      "mode": "batch"
+    },
+    {
+      "type": "note",
+      "title": "Your turn",
+      "text": "That is the tour. Open Pipeline to see how the tables hang together, or switch to SQL and write your own queries. Snapshot reads what is there now. Live keeps reading."
+    },
+    {
+      "type": "sql",
+      "sql": "SHOW TABLES",
+      "mode": "batch"
+    }
+  ],
+  "summary": "views_by_page",
+  "experiments": {
+    "race": {
+      "question": "Which page gets the most views?",
+      "key": "page",
+      "keylabel": "Page",
+      "value": "view_count",
+      "valuelabel": "Views",
+      "count": "view_count",
+      "countlabel": "page views",
+      "live": "SELECT page, view_count\nFROM views_by_page",
+      "batch": "SELECT COALESCE(page, 'unknown') AS page, COUNT(*) AS view_count\nFROM page_views$lake\nGROUP BY COALESCE(page, 'unknown')"
+    },
+    "xray": {
+      "tables": [
+        "page_views"
+      ]
+    }
+  }
+}
